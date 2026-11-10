@@ -6,6 +6,7 @@ Verify codes: 0 SEAL HOLDS, 1 SEAL BROKEN, 2 refused (no file, no seal, or unrea
 import hashlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 from datetime import datetime, timezone
@@ -21,9 +22,26 @@ def _sha256(path):
     return h.hexdigest()
 
 
+def _find_git():
+    """Absolute path to git, never one found in the current folder or through a relative PATH entry."""
+    cwd = os.path.normcase(os.path.realpath(os.getcwd()))
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or not os.path.isabs(d) or d.startswith(("\\\\", "//")):
+            continue
+        if os.path.normcase(os.path.realpath(d)) == cwd:
+            continue
+        hit = shutil.which("git", path=d)
+        if hit and os.path.isabs(hit):
+            return hit
+    return None
+
+
 def _git_commit(path):
     try:
-        out = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(path)), "rev-parse", "--short", "HEAD"],
+        git = _find_git()
+        if not git:
+            return "none"
+        out = subprocess.run([git, "-C", os.path.dirname(os.path.abspath(path)), "rev-parse", "--short", "HEAD"],
                              capture_output=True, text=True, timeout=5)
         return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else "none"
     except (OSError, subprocess.SubprocessError):

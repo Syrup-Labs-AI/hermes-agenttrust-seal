@@ -285,7 +285,9 @@ class Ledger:
         with self._flock():  # key creation is under the lock, so two first-run processes agree
             state_exists = any(os.path.isfile(p) and os.path.getsize(p) > 0
                                for p in (self.path, self.anchor_path))
-            if os.path.isfile(self.key_path) and os.path.getsize(self.key_path) == 32:
+            if os.path.islink(self.key_path) or self._key_unsafe():
+                self._broken = "key file is a link or is readable or owned by another account"
+            elif os.path.isfile(self.key_path) and os.path.getsize(self.key_path) == 32:
                 with open(self.key_path, "rb") as f:
                     self._key = f.read()
             elif state_exists or os.path.isfile(self.key_path):
@@ -301,6 +303,13 @@ class Ledger:
                 self._key = key
             if not self._broken:
                 self._load_anchor()
+
+    def _key_unsafe(self):
+        """POSIX only: the key must be ours and closed to group and others. Windows relies on the profile folder."""
+        if not hasattr(os, "getuid") or not os.path.isfile(self.key_path):
+            return False
+        st = os.stat(self.key_path)
+        return st.st_uid != os.getuid() or bool(st.st_mode & 0o077)
 
     @contextlib.contextmanager
     def _flock(self):
