@@ -66,5 +66,5 @@ def verify(path):
     except (OSError, ValueError, KeyError, TypeError):
         return 2, f"NO SEAL: {sp} is unreadable or has no sha256"
     if want == _sha256(path):
-        return 0, f"SEAL HOLDS: {path} unchanged since sealing"
+        return 0, f"SEAL HOLDS: {path} still matches its seal"
     return 1, f"SEAL BROKEN: {path} was changed after sealing"
