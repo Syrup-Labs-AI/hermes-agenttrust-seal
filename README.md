@@ -68,10 +68,17 @@ Paths with spaces: quote them in the slash command, for example `/baton verify "
 
 Where: a terminal on the machine that runs Hermes. When: after the check above passes. This changes your live Hermes, so do it on purpose.
 
-1. Copy the plugin files in (run this from the cloned folder):
+1. Copy the plugin files in (run this from the cloned folder).
+
+   macOS or Linux:
    ```bash
    mkdir -p ~/.hermes/plugins/baton
    cp __init__.py core.py receipts.py plugin.yaml ~/.hermes/plugins/baton/
+   ```
+   Windows PowerShell:
+   ```powershell
+   New-Item -ItemType Directory -Force "$HOME\.hermes\plugins\baton"
+   Copy-Item __init__.py, core.py, receipts.py, plugin.yaml "$HOME\.hermes\plugins\baton\"
    ```
 2. Turn it on (plugins are off until you opt in):
    ```bash
@@ -79,6 +86,12 @@ Where: a terminal on the machine that runs Hermes. When: after the check above p
    ```
 3. Restart Hermes so it loads the plugin. For the gateway or dashboard, relaunch that process.
 4. In a Hermes chat, type `/baton` and you should see the usage line.
+
+## First run
+
+Right after install `/baton chain` answers `NO LOG: no receipts yet, make one tool call`. That is correct, not a failure: a receipt is written after each tool call, so ask the agent to do anything that uses a tool, then run `/baton chain` again and it should say `CHAIN HOLDS`.
+
+To let the agent call the `baton` tool by itself (for example "check the baton chain"), the `baton` toolset has to be offered to it. Run `hermes tools list` and check that `baton` is enabled; if it is not, `hermes tools enable baton`. The slash command works either way. I have not tested the natural-language path in a live session yet.
 
 ## Use it
 
@@ -95,6 +108,7 @@ Then edit `handoff.md` and run verify again. It says `SEAL BROKEN`.
 hermes plugins disable baton
 rm -r ~/.hermes/plugins/baton
 ```
+Windows PowerShell: `Remove-Item -Recurse "$HOME\.hermes\plugins\baton"`
 
 ## Files
 
@@ -102,5 +116,5 @@ rm -r ~/.hermes/plugins/baton
 - `__init__.py` registers the tool and the slash command
 - `core.py` seal and verify logic, standard library only
 - `receipts.py` the receipt chain: append, verify, did_happen
-- `selftest.py` 20 checks: seal holds, tamper caught, forgery caught, missing seal refused, races, crash recovery
+- `selftest.py` 22 checks: seal holds, tamper caught, forgery caught, missing seal refused, races, crash recovery
 - `TESTING.md` what was tested and by whom

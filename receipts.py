@@ -418,7 +418,7 @@ class Ledger:
             return 1, f"CHAIN BROKEN: {self._broken}", []
         if not os.path.isfile(self.path):
             if a["count"] == 0:
-                return 2, "NO LOG: no receipts yet", []
+                return 2, "NO LOG: no receipts yet, make one tool call", []
             self._mark("log file was deleted")
             return 1, f"CHAIN BROKEN: {self._broken}", []
         recs, err, torn = self._read()
