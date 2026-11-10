@@ -91,7 +91,7 @@ Where: a terminal on the machine that runs Hermes. When: after the check above p
 
 Right after install `/baton chain` answers `NO LOG: no receipts yet, make one tool call`. That is correct, not a failure: a receipt is written after each tool call, so ask the agent to do anything that uses a tool, then run `/baton chain` again and it should say `CHAIN HOLDS`.
 
-To let the agent call the `baton` tool by itself (for example "check the baton chain"), the `baton` toolset has to be offered to it. Run `hermes tools list` and check that `baton` is enabled; if it is not, `hermes tools enable baton`. The slash command works either way. I have not tested the natural-language path in a live session yet.
+Plugins are off until you opt in. After copying the files, run `hermes plugins enable baton` and start a new session (checked on Hermes 0.22.2: `hermes plugins list` shows `not enabled` until you do, and `hermes tools list` then shows `baton` enabled). That is what lets the agent call the `baton` tool by itself, for example "check the baton chain"; the slash command works either way. I have not tested the natural-language path in a live session yet.
 
 ## Use it
 
