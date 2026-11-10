@@ -3,6 +3,7 @@ label: Baton
 kind: standalone
 version: 0.2.0
 manifest_version: 2
+requires_hermes: ">=0.22.2"
 api_version: 1
 license: MIT
 tags: [integrity, handoff, audit, receipts]

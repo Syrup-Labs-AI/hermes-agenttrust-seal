@@ -150,7 +150,7 @@ try:
     # 5. did_happen: yes for a real call, no for one that never ran, no for the wrong arguments
     yes = tool(ctx, action="did_happen", tool="terminal", args={"command": "ls"})
     no_tool = tool(ctx, action="did_happen", tool="send_email", args={"to": "x"})
-    no_args = tool(ctx, action="did_happen", tool="terminal", args={"command": "rm -rf /"})
+    no_args = tool(ctx, action="did_happen", tool="terminal", args={"command": "echo sample-tool-call"})
     if not yes["happened"] or no_tool["happened"] or no_args["happened"]:
         fail(f"did_happen wrong: yes={yes['happened']} no_tool={no_tool['happened']} no_args={no_args['happened']}")
     check("did_happen yes/no")
@@ -300,7 +300,7 @@ try:
     if a.verify()[0] != 0 or b.verify()[0] != 0:
         fail("shared-folder chain broke")
     r = a.append("read_file", {"path": os.path.join(home, "receipts.key")}, "denied")
-    r2 = a.append("read_file", {"path": "/etc/hostname"}, "ok")
+    r2 = a.append("read_file", {"path": "notes/readme.txt"}, "ok")
     if r["touches_baton_home"] is not True or r2["touches_baton_home"] is not False:
         fail(f"touches_baton_home flag wrong: {r['touches_baton_home']!r} {r2['touches_baton_home']!r}")
     # $HOME / ~ forms resolve to the Baton folder when it sits under the user's home
@@ -316,7 +316,7 @@ try:
     for cmd in ("cat $(echo /ho)me/x", "ls /tmp"):
         if receipts.touches_home("terminal", {"command": cmd}, probe) != "unknown":
             fail(f"shell command {cmd!r} should be unknown")
-    if receipts.touches_home("read_file", {"path": "/etc/hostname"}, probe) is not False:
+    if receipts.touches_home("read_file", {"path": "notes/readme.txt"}, probe) is not False:
         fail("non-shell tool with no match should be False")
     check("two ledgers share a folder; calls naming the baton home are flagged")
 
