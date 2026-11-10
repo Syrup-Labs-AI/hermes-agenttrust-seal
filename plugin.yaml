@@ -12,7 +12,7 @@ description: >
   keeps a keyed, chained, tamper-evident receipt for every tool call in a local append-only
   log, and answers "did this tool call happen" from it. Offers the /baton slash
   command and a baton tool. Local only: no network, no credentials, no
-  background work. Writes receipts.jsonl in the plugin data directory.
+  background work. Writes its log, anchor and a 0600 key file in ~/.hermes/baton/.
 author: Syrup Labs
 provides_tools:
   - baton

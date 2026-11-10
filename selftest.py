@@ -50,8 +50,7 @@ def tool(ctx, **params):
 
 
 tmp = tempfile.mkdtemp(prefix="baton space ")  # a space in the path is the regression this guards
-log = os.path.join(tmp, "receipts.jsonl")
-os.environ["BATON_RECEIPT_LOG"] = log
+os.environ["BATON_HOME"] = os.path.join(tmp, "state")
 try:
     ctx = FakeCtx()
     baton.register(ctx)
@@ -108,8 +107,9 @@ try:
 
     def fresh():
         """New chain, new key, 3 receipts. Returns (ctx, log path)."""
-        lp = os.path.join(tmp, f"run {len(CHECKS)}.jsonl")
-        receipts.reset(lp)
+        home = os.path.join(tmp, f"state {len(CHECKS)}")
+        receipts.reset(home)
+        lp = os.path.join(home, "receipts.jsonl")
         c = FakeCtx()
         baton.register(c)
         for name, args, res in CALLS:
@@ -129,8 +129,19 @@ try:
         fail(f"expected 3 receipts, found {len(lines_of(log))}")
     if not tool(ctx, action="chain")["holds"]:
         fail("clean chain did not hold")
-    if "key" in open(log, encoding="utf-8").read().lower():
-        fail("key material appears in the log")
+    home = os.path.dirname(log)
+    keyb = open(os.path.join(home, "receipts.key"), "rb").read()
+    if len(keyb) != 32:
+        fail("key file is not 32 bytes")
+    for fn in os.listdir(home):
+        if fn != "receipts.key" and keyb in open(os.path.join(home, fn), "rb").read():
+            fail(f"key material appears in {fn}")
+    if os.name == "posix" and (os.stat(os.path.join(home, "receipts.key")).st_mode & 0o077):
+        fail("key file is readable by group or others")
+    if os.path.commonpath([os.path.abspath(home), HERE]) == HERE:
+        fail("state home is inside the plugin folder")
+    if keyb.hex() in json.dumps(tool(ctx, action="chain")):
+        fail("tool result leaks the key")
     check("one receipt per tool call, keyed chain holds")
 
     # 5. did_happen: yes for a real call, no for one that never ran, no for the wrong arguments
@@ -204,6 +215,33 @@ try:
         fail("caller-supplied head is still accepted")
     check("TAMPER delete/truncate/append/empty/file-delete caught by the in-memory anchor")
 
+    # 8b. TAMPER D: attacker rewrites the log AND the anchor with plain (unkeyed) hashes; a restarted
+    #     process (new Ledger over the same state home) must refuse it. Also a clean restart must hold.
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    again = receipts.Ledger(home)
+    if again.verify()[0] != 0:
+        fail("clean chain did not verify after a restart")
+    if again.append("terminal", {"command": "id"}, "u") is None or again.verify()[0] != 0:
+        fail("could not extend a clean chain after a restart")
+    prev, forged = receipts.GENESIS, []
+    for i, (name, args, res) in enumerate(CALLS, 1):
+        r = {"seq": i, "tool": name if i != 2 else "send_email", "args_sha256": receipts.args_hash(args),
+             "result_sha256": receipts.sha(res), "ts": "2026-01-01T00:00:00Z", "task_id": "t1", "prev": prev}
+        r["hash"] = receipts.sha(json.dumps({k: r[k] for k in receipts._FIELDS}, sort_keys=True,
+                                            separators=(",", ":")))
+        prev = r["hash"]
+        forged.append(json.dumps(r, sort_keys=True))
+    write(log, forged)
+    with open(os.path.join(home, "receipts.anchor"), "w", encoding="utf-8") as fh:
+        json.dump({"count": 3, "head": prev, "mac": receipts.sha("anchor|3|" + prev)}, fh)
+    restarted = receipts.Ledger(home)
+    if restarted.verify()[0] != 1 or restarted.did_happen("send_email")[0]:
+        fail("full forgery of log AND anchor accepted after restart")
+    if restarted.append("terminal", {}, "x") is not None:
+        fail("extended a forged chain")
+    check("TAMPER log+anchor rewrite caught after restart; clean restart holds and extends")
+
     # 9. a broken chain is not extended; the break is sticky even if the file is restored
     ctx, log = fresh()
     good = lines_of(log)
@@ -217,7 +255,7 @@ try:
     check("broken chain refused, not extended, stays broken")
 
     # 10. missing log in a fresh run is refused, not a pass
-    receipts.reset(os.path.join(tmp, "never written.jsonl"))
+    receipts.reset(os.path.join(tmp, "empty state"))
     ctx = FakeCtx()
     baton.register(ctx)
     if tool(ctx, action="chain")["code"] != 2 or tool(ctx, action="did_happen", tool="terminal")["happened"]:
@@ -231,7 +269,7 @@ try:
             fail(f"machine path left in {name}")
     check("no machine paths")
 finally:
-    os.environ.pop("BATON_RECEIPT_LOG", None)
+    os.environ.pop("BATON_HOME", None)
     shutil.rmtree(tmp, ignore_errors=True)
 
 print(f"SELFTEST PASS ({len(CHECKS)}/{len(CHECKS)}): " + "; ".join(CHECKS))
