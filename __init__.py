@@ -45,7 +45,7 @@ SCHEMA = {
 def run(action, path="", author="agent", **kw):
     """Shared by the tool and the slash command. Returns a dict with code, message, holds."""
     if action == "seal":
-        code, msg, rec = core.seal(path, author or "agent")
+        code, msg, rec = core.seal(path, author or "agent", replace=bool(kw.get("replace")))
         return {"success": code == 0, "code": code, "message": msg, "seal": rec}
     if action == "verify":
         code, msg = core.verify(path)
@@ -64,6 +64,7 @@ def run(action, path="", author="agent", **kw):
 def _tool(params, **kwargs):
     del kwargs
     p = dict(params or {})
+    p.pop("replace", None)  # replacing a seal is for a person typing the slash command, never the agent tool
     return json.dumps(run(p.pop("action", ""), p.pop("path", ""), p.pop("author", "agent"), **p))
 
 
@@ -79,19 +80,22 @@ def _slash(raw_args):
     raw = (raw_args or "").strip()
     head, _, rest = raw.partition(" ")
     rest = rest.strip()
+    replace = False
+    if head == "seal" and rest.endswith("--replace"):
+        replace, rest = True, rest[:-len("--replace")].strip()
     if head in ("seal", "verify") and rest:
         bare = rest.strip('"')
         if os.path.isfile(bare):  # the whole remainder is one existing path, spaces and all
-            return run(head, bare)["message"]
+            return run(head, bare, replace=replace)["message"]
         t = _tokens(rest)
         author = t[1] if head == "seal" and len(t) > 1 else "agent"
-        return run(head, t[0], author)["message"]
+        return run(head, t[0], author, replace=replace)["message"]
     if head == "chain":
         return run("chain")["message"]
     if head == "did" and rest:
         t = _tokens(rest)
         return run("did_happen", tool=t[0], args_sha256=t[1] if len(t) > 1 else None)["message"]
-    return ("Usage: /baton seal <file> [author] | verify <file> | chain | did <tool> [args_sha256]"
+    return ("Usage: /baton seal <file> [author] [--replace] | verify <file> | chain | did <tool> [args_sha256]"
             " (quote paths that contain spaces)")
 
 
@@ -108,5 +112,5 @@ def _post_tool_call(tool_name="", args=None, result="", task_id="", **kwargs):
 def register(ctx):
     ctx.register_tool(name="baton", toolset="baton", schema=SCHEMA, handler=_tool)
     ctx.register_command("baton", handler=_slash, description="Seal a file, verify its seal, check receipts",
-                         args_hint="seal <file> [author] | verify <file> | chain | did <tool>")
+                         args_hint="seal <file> [author] [--replace] | verify <file> | chain | did <tool>")
     ctx.register_hook("post_tool_call", _post_tool_call)

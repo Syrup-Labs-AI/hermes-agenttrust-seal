@@ -48,13 +48,20 @@ def _git_commit(path):
         return "none"
 
 
-def seal(path, author="agent", include_host=False):
+def seal(path, author="agent", include_host=False, replace=False):
     """Write <path>.seal.json. Returns (code, message, seal_dict_or_None).
 
     The host name is recorded only when include_host=True (off by default: it is a privacy leak).
+    A symbolic link as the file or as its seal is refused. An existing seal is never overwritten unless
+    replace=True, which only the typed slash command (a person) can ask for, never the agent tool.
     """
     if not os.path.isfile(path):
         return 2, f"REFUSED: no such file {path}", None
+    sp = path + SEAL_SUFFIX
+    if os.path.islink(path) or os.path.islink(sp):
+        return 2, "REFUSED: the file or its seal is a symbolic link", None
+    if os.path.lexists(sp) and not replace:
+        return 2, f"REFUSED: {sp} already exists. A person can replace it with /baton seal <file> --replace", None
     rec = {
         "file": os.path.basename(path),
         "sha256": _sha256(path),
@@ -65,9 +72,22 @@ def seal(path, author="agent", include_host=False):
     }
     if include_host:
         rec["host"] = socket.gethostname()
-    with open(path + SEAL_SUFFIX, "w", encoding="utf-8") as f:
-        json.dump(rec, f)
-        f.write("\n")
+    tmp = f"{sp}.{os.getpid()}.new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+            f.write("\n")
+        if replace:
+            os.replace(tmp, sp)
+        else:
+            try:
+                os.link(tmp, sp)  # fails if a seal appeared meanwhile
+            except FileExistsError:
+                return 2, f"REFUSED: {sp} already exists", None
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
     return 0, f"SEALED {path}  sha256 {rec['sha256'][:16]}...  by {author}  {rec['sealed_at']}", rec
 
 

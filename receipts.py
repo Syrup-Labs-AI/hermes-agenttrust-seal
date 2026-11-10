@@ -290,6 +290,7 @@ class Ledger:
             elif os.path.isfile(self.key_path) and os.path.getsize(self.key_path) == 32:
                 with open(self.key_path, "rb") as f:
                     self._key = f.read()
+                self._check_pin()
             elif state_exists or os.path.isfile(self.key_path):
                 self._broken = "key missing or damaged while state exists"
             else:
@@ -301,8 +302,33 @@ class Ledger:
                     os.fsync(f.fileno())
                 _fsync_dir(self.home)
                 self._key = key
+                self._write_pin()
             if not self._broken:
                 self._load_anchor()
+
+    def _pin_path(self):
+        """Key fingerprint copy kept beside the Baton folder, not in it."""
+        return os.path.join(os.path.dirname(self.home_real), "." + os.path.basename(self.home_real) + ".keypin")
+
+    def _write_pin(self):
+        try:
+            with open(self._pin_path(), "w", encoding="utf-8") as f:
+                f.write(hashlib.sha256(self._key).hexdigest() + chr(10))
+        except OSError:
+            pass  # the pin is a second tripwire, never a reason to stop writing receipts
+
+    def _check_pin(self):
+        """A swapped key file with the old pin left in place is caught. Same-account code can still rewrite both."""
+        pp = self._pin_path()
+        if not os.path.isfile(pp):
+            self._write_pin()  # first start after an upgrade: trust on first use
+            return
+        try:
+            pin = open(pp, encoding="utf-8").read().strip()
+        except OSError:
+            return
+        if pin != hashlib.sha256(self._key).hexdigest():
+            self._broken = "key file does not match its fingerprint pin (key swapped?)"
 
     def _key_unsafe(self):
         """POSIX only: the key must be ours and closed to group and others. Windows relies on the profile folder."""

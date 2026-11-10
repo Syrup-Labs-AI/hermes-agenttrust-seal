@@ -572,6 +572,49 @@ try:
         fail("missing log not refused")
     check("no log refused")
 
+    # 10b. seal hardening: no silent re-seal, no symlinks, the agent tool can never replace
+    f3 = os.path.join(tmp, "reseal.md")
+    with open(f3, "w", encoding="utf-8") as fh:
+        fh.write("one" + chr(10))
+    if baton.core.seal(f3, "a")[0] != 0:
+        fail("first seal refused")
+    with open(f3, "w", encoding="utf-8") as fh:
+        fh.write("two" + chr(10))
+    if baton.core.seal(f3, "a")[0] != 2:
+        fail("an existing seal was silently overwritten")
+    if baton.core.verify(f3)[0] != 1:
+        fail("a refused re-seal must leave the old seal in place")
+    tool_out = json.loads(baton._tool({"action": "seal", "path": f3, "author": "agent", "replace": True}))
+    if tool_out["code"] != 2:
+        fail("the agent tool replaced a seal")
+    ctx0 = FakeCtx()
+    baton.register(ctx0)
+    msg = ctx0.commands["baton"]('seal "' + f3 + '" --replace')
+    if not msg.startswith("SEALED") or baton.core.verify(f3)[0] != 0:
+        fail(f"a typed --replace did not re-seal: {msg}")
+    link = os.path.join(tmp, "link.md")
+    try:
+        os.symlink(f3, link)
+        linked = True
+    except (OSError, NotImplementedError, AttributeError):
+        linked = False  # no symlink right on this machine
+    if linked and baton.core.seal(link, "a", replace=True)[0] != 2:
+        fail("a symlinked file was sealed")
+    check("seal: no silent overwrite, no symlink, agent tool cannot replace, typed --replace can")
+
+    # 10c. key fingerprint pin: a swapped key with the old pin left in place fails closed
+    c9, lp9 = fresh()
+    home9 = os.path.dirname(lp9)
+    pin9 = os.path.join(os.path.dirname(home9), "." + os.path.basename(home9) + ".keypin")
+    if not os.path.isfile(pin9):
+        fail("no key pin written")
+    with open(os.path.join(home9, "receipts.key"), "wb") as fh:
+        fh.write(os.urandom(32))
+    receipts.reset(home9)
+    if receipts.verify_chain()[0] != 1 or "pin" not in receipts.verify_chain()[1]:
+        fail(f"swapped key not caught by the pin: {receipts.verify_chain()}")
+    check("key pin: swapped key caught")
+
     # 11. scrub: no machine paths in the shipped source
     for name in ("core.py", "receipts.py", "__init__.py", "selftest.py", "plugin.yaml", "README.md"):
         text = open(os.path.join(HERE, name), encoding="utf-8").read()

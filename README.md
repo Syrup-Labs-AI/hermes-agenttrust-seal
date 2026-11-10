@@ -58,6 +58,8 @@ It stops: an edit to the log after the fact by anything that cannot read the key
 
 The `touches_baton_home` flag is a conservative, best-effort classifier with three values. `true`: the arguments name the Baton folder (after expanding `~`, `$HOME`, `$HERMES_HOME`, `$BATON_HOME`, folding backslashes, joining relative paths with the current directory and normalizing `.` and `..`). `false`: every string in the arguments is provably not a path (no slash, backslash, leading dot, tilde, `$`, `%` or glob character, no drive prefix, no hint word such as "baton"), nothing was cut off, and the tool is not shell-like. `"unknown"`: everything else, including every shell-like tool, every path-like argument that did not match, network and device paths, and arguments too large or deeply nested to scan. So `false` means "no path-like or expansion token was present", not "the call did not touch the folder". The check is purely lexical: argument strings are never handed to the filesystem (no realpath, no stat), so a network path in a tool argument cannot make the plugin touch the network. Symlinks are resolved only for the Baton folder itself. It is a hint, never a guarantee.
 
+The key also has a fingerprint pin kept beside the Baton folder (`.baton.keypin` next to it). If the key file is swapped and the pin is left behind, the chain reports BROKEN. A process running as the same user can rewrite both, so this is a second tripwire, not a defense against the agent itself.
+
 Residual risks: rolling the log and the anchor back together to an older consistent pair (and replaying a pre-promote anchor) is caught only by a process that already saw the newer count, not by a freshly started one; deleting the log and the anchor together while keeping the key looks like a fresh install; hashes of arguments and results are unsalted sha256, so low-entropy arguments are guessable from the log; the log proves what Hermes reported to this plugin, not that a tool did what it claimed. Upgrade path (not built): keep the key and a monotonic counter under a separate OS user or in a hardware key store.
 
 Disclosure: the receipt log, anchor, lock and key are written only inside the Baton folder. The seal feature separately writes `<file>.seal.json` beside whatever file you ask it to seal, and runs `git rev-parse` (no shell) to record a commit. No network, no external credentials, no background process. The key is local state that this plugin generates; it is not a credential for any service.
@@ -102,6 +104,8 @@ Plugins are off until you opt in. After copying the files, run `hermes plugins e
 
 Then edit `handoff.md` and run verify again. It says `SEAL BROKEN`.
 
+Sealing a file that already has a seal is refused, so nothing can quietly re-seal an edited file. A person who means to can type `/baton seal handoff.md agent-a --replace`. The agent tool cannot replace a seal, and a symbolic link as the file or its seal is refused.
+
 ## Remove
 
 ```bash
@@ -116,5 +120,5 @@ Windows PowerShell: `Remove-Item -Recurse "$HOME\.hermes\plugins\baton"`
 - `__init__.py` registers the tool and the slash command
 - `core.py` seal and verify logic, standard library only
 - `receipts.py` the receipt chain: append, verify, did_happen
-- `selftest.py` 22 checks: seal holds, tamper caught, forgery caught, missing seal refused, races, crash recovery
+- `selftest.py` 24 checks: seal holds, tamper caught, forgery caught, missing seal refused, races, crash recovery
 - `TESTING.md` what was tested and by whom
