@@ -6,8 +6,9 @@ One agent finishes a file and seals it. The next agent verifies the seal before 
 
 ## What it adds
 
-- Slash command: `/baton seal <file> [author]` and `/baton verify <file>`
-- Tool: `baton` (action `seal` or `verify`, plus `path`, optional `author`), so an agent can call it by itself
+- Slash command: `/baton seal <file> [author]`, `/baton verify <file>`, `/baton chain`, `/baton did <tool> [args_sha256]`
+- Tool: `baton` (action `seal`, `verify`, `chain` or `did_happen`), so an agent can call it by itself
+- Hook: `post_tool_call`, which writes a tamper-evident receipt for every tool call (see Receipts below)
 
 A seal is a small file next to the original: `<file>.seal.json`. It holds the sha256, size, author, UTC time and git commit if any. The host name is not recorded unless you ask for it. The format matches the shell tool `baton-seal`, so either one can verify the other's seals.
 
@@ -19,7 +20,7 @@ Results:
 | SEAL BROKEN | File changed after sealing | 1 |
 | NO SEAL / REFUSED | No seal, no file, or unreadable seal | 2 |
 
-Local only. No network, no keys, no background work.
+Local only. No network, no external credentials, no background work. The only secret is a random key the plugin generates for itself (see Receipts).
 
 ## Check it first (no install)
 
@@ -43,11 +44,13 @@ The plugin registers a `post_tool_call` hook. Each tool call appends one line to
 
 Where it lives: one folder, `~/.hermes/baton/` (or `$HERMES_HOME/baton/`, or the folder in `BATON_HOME`). It holds `receipts.jsonl` (the log), `receipts.key` (the key, mode 0600 where the OS enforces it, outside the plugin folder and any repo, never copied into a seal, receipt or tool result, never printed) and `receipts.anchor` (newest hash and count, itself MAC'd with the key). On Windows the 0600 mode is not enforced by the OS; rely on the folder being inside your user profile.
 
-- `/baton chain` or tool action `chain`: recompute every hash and compare with the anchor. `CHAIN HOLDS` or `CHAIN BROKEN`. Nobody can pass in a head to compare against.
+- `/baton chain` or tool action `chain`: recompute every hash and compare with the anchor (one read of the log; `did_happen` searches those same verified records). `CHAIN HOLDS` or `CHAIN BROKEN`. Nobody can pass in a head to compare against.
 - `/baton did <tool> [args_sha256]` or tool action `did_happen`: did this tool call happen, yes or no. Yes only if the chain verifies and a matching receipt exists. A broken or missing log answers no.
-- A broken chain is never extended and never heals.
+- A broken chain is never extended. Two Hermes processes may share the folder (an OS lock serializes them). Verifying costs a full read of the log, so very long logs are slow; rotate by moving the folder.
 
-Tamper-evident, not tamper-proof. It stops an edit to the log after the fact by anything that cannot read the key file (including a full rewrite with recomputed hashes, deleted, truncated, inserted or reordered receipts), and accidental change. It does NOT stop a process running as the same user that can read the key file, which includes an agent with shell access on that account; such a process can forge a chain, or roll the log and anchor back together. It proves what Hermes reported to this plugin, not that a tool did what it claimed. Upgrade path (not built): keep the key under a separate user, or in a hardware key store.
+Tamper-evident, not tamper-proof. An agent with shell access on the same account can read the key, so this protects against after-the-fact edits by anything without key access, and is NOT a defense against the agent itself.
+
+It stops: an edit to the log after the fact by anything that cannot read the key file (a rewrite with recomputed plain hashes, deleted, truncated, inserted or reordered receipts, a deleted log) and accidental change. If the key goes missing or damaged while state exists, it fails closed: it reports BROKEN and refuses new receipts until an operator moves the `baton` folder aside on purpose. It does NOT stop a process running as the same user that can read the key file: that process can forge a valid chain and a valid anchor. Any call whose arguments mention the Baton folder is flagged (`touches_baton_home: true` on its receipt), so an attempt to go for the key leaves a mark, if the log is still intact. Residual risks: rolling the log and the anchor back together to an older consistent pair is caught only by a process that already saw the newer count, not by a freshly started one; hashes of arguments and results are unsalted sha256, so low-entropy arguments are guessable from the log; the log proves what Hermes reported to this plugin, not that a tool did what it claimed. Upgrade path (not built): keep the key and a monotonic counter under a separate OS user or in a hardware key store.
 
 Disclosure: it writes only inside that folder. No network, no external credentials, no background process. The key is local state that this plugin generates; it is not a credential for any service.
 

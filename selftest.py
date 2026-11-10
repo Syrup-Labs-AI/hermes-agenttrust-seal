@@ -105,9 +105,12 @@ try:
     CALLS = (("terminal", {"command": "ls"}, "a.txt"), ("read_file", {"path": "x"}, "hello"),
              ("terminal", {"command": "pwd"}, "/w"))
 
+    COUNTER = [0]
+
     def fresh():
         """New chain, new key, 3 receipts. Returns (ctx, log path)."""
-        home = os.path.join(tmp, f"state {len(CHECKS)}")
+        COUNTER[0] += 1
+        home = os.path.join(tmp, f"state {COUNTER[0]}")
         receipts.reset(home)
         lp = os.path.join(home, "receipts.jsonl")
         c = FakeCtx()
@@ -172,7 +175,7 @@ try:
     forged, prev = [], receipts.GENESIS
     for i, (name, args, res) in enumerate(CALLS, 1):
         r = {"seq": i, "tool": name if i != 2 else "send_email", "args_sha256": receipts.args_hash(args),
-             "result_sha256": receipts.sha(res), "ts": "2026-01-01T00:00:00Z", "task_id": "t1", "prev": prev}
+             "result_sha256": receipts.sha(res), "ts": "2026-01-01T00:00:00Z", "task_id": "t1", "touches_baton_home": False, "prev": prev}
         r["hash"] = receipts.sha(json.dumps({k: r[k] for k in receipts._FIELDS}, sort_keys=True,
                                             separators=(",", ":")))
         prev = r["hash"]
@@ -188,7 +191,7 @@ try:
     prev, forged = receipts.GENESIS, []
     for i, (name, args, res) in enumerate(CALLS, 1):
         r = {"seq": i, "tool": name, "args_sha256": receipts.args_hash(args), "result_sha256": receipts.sha(res),
-             "ts": "2026-01-01T00:00:00Z", "task_id": "t1", "prev": prev}
+             "ts": "2026-01-01T00:00:00Z", "task_id": "t1", "touches_baton_home": False, "prev": prev}
         body = json.dumps({k: r[k] for k in receipts._FIELDS}, sort_keys=True, separators=(",", ":"))
         r["hash"] = _h.new(b"guessed-key", body.encode(), _hl.sha256).hexdigest()
         prev = r["hash"]
@@ -227,7 +230,7 @@ try:
     prev, forged = receipts.GENESIS, []
     for i, (name, args, res) in enumerate(CALLS, 1):
         r = {"seq": i, "tool": name if i != 2 else "send_email", "args_sha256": receipts.args_hash(args),
-             "result_sha256": receipts.sha(res), "ts": "2026-01-01T00:00:00Z", "task_id": "t1", "prev": prev}
+             "result_sha256": receipts.sha(res), "ts": "2026-01-01T00:00:00Z", "task_id": "t1", "touches_baton_home": False, "prev": prev}
         r["hash"] = receipts.sha(json.dumps({k: r[k] for k in receipts._FIELDS}, sort_keys=True,
                                             separators=(",", ":")))
         prev = r["hash"]
@@ -241,6 +244,99 @@ try:
     if restarted.append("terminal", {}, "x") is not None:
         fail("extended a forged chain")
     check("TAMPER log+anchor rewrite caught after restart; clean restart holds and extends")
+
+    # 8c. FAIL CLOSED: key deleted while state exists -> BROKEN, new receipts refused, nothing renamed or re-created
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    os.remove(os.path.join(home, "receipts.key"))
+    nolock = receipts.Ledger(home)
+    if nolock.verify()[0] != 1 or "key missing" not in nolock.verify()[1]:
+        fail(f"missing key not reported broken: {nolock.verify()}")
+    if nolock.append("terminal", {}, "x") is not None or len(lines_of(log)) != 3:
+        fail("a receipt was accepted with the key missing")
+    if os.path.exists(os.path.join(home, "receipts.key")) or any(".orphaned" in n for n in os.listdir(home)):
+        fail("state was silently reset after the key went missing")
+    if nolock.did_happen("terminal")[0]:
+        fail("did_happen answered yes with the key missing")
+    check("TAMPER key deleted: fails closed, no silent reset")
+
+    # 8d. ROLLBACK: truncate the log and put back an older anchor (no key needed to do this)
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    ap = os.path.join(home, "receipts.anchor")
+    old_anchor = open(ap, "rb").read()
+    led = receipts.get()
+    led.append("terminal", {"command": "uname"}, "Linux")  # 4th receipt
+    keep = lines_of(log)[:3]
+    write(log, keep)
+    with open(ap, "wb") as fh:
+        fh.write(old_anchor)
+    if led.verify()[0] != 1:
+        fail("rollback of log+anchor not caught by the process that saw the newer count")
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    receipts.get().append("terminal", {"command": "uname"}, "Linux")
+    write(log, lines_of(log)[:3])  # truncate only; anchor still says 4
+    if receipts.Ledger(home).verify()[0] != 1:
+        fail("log truncated below the anchor not caught after restart")
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    ap = os.path.join(home, "receipts.anchor")
+    stale = open(ap, "rb").read()
+    receipts.get().append("terminal", {"command": "uname"}, "Linux")
+    with open(ap, "wb") as fh:
+        fh.write(stale)  # old anchor, intact longer log
+    if receipts.Ledger(home).verify()[0] != 1:
+        fail("old anchor over a longer log accepted after restart")
+    check("TAMPER rollback: truncated log / stale anchor caught (same process and restart)")
+
+    # 8e. two processes sharing one state home do not break each other; touches_baton_home is flagged
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    a, b = receipts.Ledger(home), receipts.Ledger(home)
+    for i in range(3):
+        if a.append("terminal", {"i": i}, "a") is None or b.append("terminal", {"j": i}, "b") is None:
+            fail("shared-folder append refused")
+    if a.verify()[0] != 0 or b.verify()[0] != 0:
+        fail("shared-folder chain broke")
+    r = a.append("read_file", {"path": os.path.join(home, "receipts.key")}, "denied")
+    r2 = a.append("read_file", {"path": "/etc/hostname"}, "ok")
+    if not r["touches_baton_home"] or r2["touches_baton_home"]:
+        fail("touches_baton_home flag wrong")
+    check("two ledgers share a folder; calls naming the baton home are flagged")
+
+    # 8f. crash recovery: (i) intent written but the log line never landed -> still holds and extends;
+    #     (ii) the line landed but the promote never ran -> recovered; (iii) a log line with no matching intent -> BROKEN
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    led = receipts.get()
+    led._save_anchor(led._count, led._head, led._count + 1, "f" * 64)
+    again = receipts.Ledger(home)
+    if again.verify()[0] != 0 or again.append("terminal", {"command": "id"}, "u") is None:
+        fail("crash before the log line should hold and extend")
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    led = receipts.get()
+    ap = os.path.join(home, "receipts.anchor")
+    led.append("terminal", {"command": "id"}, "u")
+    done = open(ap, "rb").read()
+    # rebuild the pre-promote anchor: committed 3, pending 4
+    recs4 = [json.loads(x) for x in lines_of(log)]
+    led._save_anchor(3, recs4[2]["hash"], 4, recs4[3]["hash"])
+    if receipts.Ledger(home).verify()[0] != 0:
+        fail("crash after the log line (before promote) not recovered")
+    with open(ap, "wb") as fh:
+        fh.write(done)
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    ap = os.path.join(home, "receipts.anchor")
+    pre = open(ap, "rb").read()
+    receipts.get().append("terminal", {"command": "id"}, "u")
+    with open(ap, "wb") as fh:
+        fh.write(pre)  # a longer log with no pending intent: a keyless anchor rollback
+    if receipts.Ledger(home).verify()[0] != 1:
+        fail("log line without a matching intent accepted")
+    check("crash windows recovered; unmatched extra line is BROKEN")
 
     # 9. a broken chain is not extended; the break is sticky even if the file is restored
     ctx, log = fresh()
