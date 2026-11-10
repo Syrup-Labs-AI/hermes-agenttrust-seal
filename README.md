@@ -37,14 +37,17 @@ hermes plugins validate baton
 
 You should see `Validation passed.`
 
-## Receipts: a receipt for every tool call
+## Receipts: tamper-evident receipts for every tool call
 
-The plugin registers a `post_tool_call` hook. Each tool call appends one line to a local log, `receipts.jsonl` (in the Hermes plugin data directory, or `~/.baton/`, or the path in `BATON_RECEIPT_LOG`). A receipt holds the tool name, sha256 of the arguments, sha256 of the result, UTC time, the previous receipt's hash, and its own hash. Together they form a chain.
+The plugin registers a `post_tool_call` hook. Each tool call appends one line to a local log, `receipts-<time>-<pid>.jsonl` (in the Hermes plugin data directory, or `~/.baton/`, or the path in `BATON_RECEIPT_LOG`). A receipt holds the tool name, sha256 of the arguments, sha256 of the result, UTC time, the previous receipt's hash, and its own hash. The hash is HMAC-SHA256 under a random key made when the plugin loads.
 
-- `/baton chain [head]` or tool action `chain`: recompute every hash. `CHAIN HOLDS` or `CHAIN BROKEN`.
-- `/baton did <tool> [args_sha256]` or tool action `did_happen`: did this tool call happen, yes or no. It answers yes only if the chain verifies and a matching receipt exists. A broken or missing log answers no.
-- Honest limits: the log proves what Hermes reported to this plugin, not that the tool did what it claimed. Editing or deleting a middle receipt is caught. Dropping the newest receipts is only caught if you saved the head hash earlier and pass it as `expected_head`. Anyone who can rewrite the whole file and recompute every hash can forge a chain, so keep the head somewhere else.
-- Disclosure: it writes only that local file. No network, no credentials, no background process.
+- `/baton chain` or tool action `chain`: recompute every hash and compare with the in-memory anchor. `CHAIN HOLDS` or `CHAIN BROKEN`.
+- `/baton did <tool> [args_sha256]` or tool action `did_happen`: did this tool call happen, yes or no. Yes only if the chain verifies and a matching receipt exists. A broken or missing log answers no.
+- A broken chain is never extended and never heals: after a break, new receipts are refused.
+
+Threat model, plainly. The key and the anchor (newest hash and receipt count) live only in the memory of the Hermes process. They are never written to disk, logged, or returned by a tool, and a caller cannot supply its own head. So the log detects edits, deletions, reordering, insertions, truncation, deletion of the file, and a wholesale rewrite with recomputed hashes, by anything that cannot read that process's memory. It does NOT protect against a compromised Hermes host process, or anything that can read its memory. It is tamper-evident, not tamper-proof. It proves what Hermes reported to this plugin, not that a tool did what it claimed. Cost of keeping the key in memory only: a restart starts a new chain in a new file, and the plugin cannot verify earlier files.
+
+Disclosure: it writes only that local file (mode 0600 where the OS supports it). No network, no credentials, no background process.
 
 Paths with spaces: quote them in the slash command, for example `/baton verify "C:\My Files\handoff.md"`.
 

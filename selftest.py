@@ -102,20 +102,36 @@ try:
         fail("corrupt seal not refused")
     check("missing seal / file / corrupt seal refused")
 
-    # 4. receipts: the hook writes one receipt per tool call and the chain holds
-    for name, args, res in (("terminal", {"command": "ls"}, "a.txt"),
-                            ("read_file", {"path": "x"}, "hello"),
-                            ("terminal", {"command": "pwd"}, "/w")):
-        ctx.hooks["post_tool_call"](tool_name=name, args=args, result=res, task_id="t1", duration_ms=5)
-    with open(log, encoding="utf-8") as fh:
-        n = len([x for x in fh if x.strip()])
-    if n != 3:
-        fail(f"expected 3 receipts, found {n}")
-    c = tool(ctx, action="chain")
-    if not c["holds"]:
-        fail(f"clean chain did not hold: {c}")
-    head = c["head"]
-    check("one receipt per tool call, chain holds")
+    # 4. receipts: the hook writes one receipt per tool call and the keyed chain holds
+    CALLS = (("terminal", {"command": "ls"}, "a.txt"), ("read_file", {"path": "x"}, "hello"),
+             ("terminal", {"command": "pwd"}, "/w"))
+
+    def fresh():
+        """New chain, new key, 3 receipts. Returns (ctx, log path)."""
+        lp = os.path.join(tmp, f"run {len(CHECKS)}.jsonl")
+        receipts.reset(lp)
+        c = FakeCtx()
+        baton.register(c)
+        for name, args, res in CALLS:
+            c.hooks["post_tool_call"](tool_name=name, args=args, result=res, task_id="t1", duration_ms=5)
+        return c, lp
+
+    def lines_of(lp):
+        with open(lp, encoding="utf-8") as fh:
+            return fh.read().splitlines()
+
+    def write(lp, lines):
+        with open(lp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines) + "\n")
+
+    ctx, log = fresh()
+    if len(lines_of(log)) != 3:
+        fail(f"expected 3 receipts, found {len(lines_of(log))}")
+    if not tool(ctx, action="chain")["holds"]:
+        fail("clean chain did not hold")
+    if "key" in open(log, encoding="utf-8").read().lower():
+        fail("key material appears in the log")
+    check("one receipt per tool call, keyed chain holds")
 
     # 5. did_happen: yes for a real call, no for one that never ran, no for the wrong arguments
     yes = tool(ctx, action="did_happen", tool="terminal", args={"command": "ls"})
@@ -125,47 +141,90 @@ try:
         fail(f"did_happen wrong: yes={yes['happened']} no_tool={no_tool['happened']} no_args={no_args['happened']}")
     check("did_happen yes/no")
 
-    # 6. TAMPER: edit one receipt in the middle; the chain must FAIL and did_happen must say no
-    with open(log, encoding="utf-8") as fh:
-        lines = fh.read().splitlines()
-    rec = json.loads(lines[1])
-    rec["tool"] = "send_email"  # rewrite history: pretend the 2nd call was something else
-    lines[1] = json.dumps(rec, sort_keys=True)
-    with open(log, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("\n".join(lines) + "\n")
+    # 6. TAMPER A: edit one receipt in place; the chain must FAIL and did_happen must say no
+    ctx, log = fresh()
+    ln = lines_of(log)
+    rec = json.loads(ln[1])
+    rec["tool"] = "send_email"
+    ln[1] = json.dumps(rec, sort_keys=True)
+    write(log, ln)
     bad = tool(ctx, action="chain")
     if bad["holds"] or bad["code"] != 1:
         fail(f"edited receipt NOT caught: {bad}")
     if tool(ctx, action="did_happen", tool="send_email")["happened"]:
         fail("did_happen trusted a tampered log")
-    check("receipt edit caught (chain fails, did_happen says no)")
+    check("TAMPER edit caught")
 
-    # 7. TAMPER: delete a middle receipt, and truncate the tail (needs the saved head)
-    rec["tool"] = "read_file"
-    lines[1] = json.dumps(rec, sort_keys=True)
-    with open(log, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("\n".join(lines) + "\n")
-    if not tool(ctx, action="chain", expected_head=head)["holds"]:
-        fail("restored log should hold")
-    with open(log, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("\n".join([lines[0], lines[2]]) + "\n")
+    # 7. TAMPER B (the forgery): rewrite the WHOLE log with a consistent plain-sha256 chain.
+    #    An attacker who can write the file but cannot read the key does exactly this.
+    ctx, log = fresh()
+    forged, prev = [], receipts.GENESIS
+    for i, (name, args, res) in enumerate(CALLS, 1):
+        r = {"seq": i, "tool": name if i != 2 else "send_email", "args_sha256": receipts.args_hash(args),
+             "result_sha256": receipts.sha(res), "ts": "2026-01-01T00:00:00Z", "task_id": "t1", "prev": prev}
+        r["hash"] = receipts.sha(json.dumps({k: r[k] for k in receipts._FIELDS}, sort_keys=True,
+                                            separators=(",", ":")))
+        prev = r["hash"]
+        forged.append(json.dumps(r, sort_keys=True))
+    write(log, forged)
     if tool(ctx, action="chain")["holds"]:
-        fail("deleted middle receipt NOT caught")
-    with open(log, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("\n".join(lines[:2]) + "\n")
-    if tool(ctx, action="chain")["holds"] is not True:
-        fail("a truncated chain is internally valid (documented limit)")
-    if tool(ctx, action="chain", expected_head=head)["holds"]:
-        fail("truncated tail NOT caught with the saved head")
-    check("deleted receipt caught; truncation caught with saved head")
+        fail("FORGED unkeyed chain accepted")
+    if tool(ctx, action="did_happen", tool="send_email")["happened"]:
+        fail("did_happen believed a forged log")
+    # also forged with a guessed key
+    ctx, log = fresh()
+    import hmac as _h, hashlib as _hl
+    prev, forged = receipts.GENESIS, []
+    for i, (name, args, res) in enumerate(CALLS, 1):
+        r = {"seq": i, "tool": name, "args_sha256": receipts.args_hash(args), "result_sha256": receipts.sha(res),
+             "ts": "2026-01-01T00:00:00Z", "task_id": "t1", "prev": prev}
+        body = json.dumps({k: r[k] for k in receipts._FIELDS}, sort_keys=True, separators=(",", ":"))
+        r["hash"] = _h.new(b"guessed-key", body.encode(), _hl.sha256).hexdigest()
+        prev = r["hash"]
+        forged.append(json.dumps(r, sort_keys=True))
+    write(log, forged)
+    if tool(ctx, action="chain")["holds"]:
+        fail("chain forged with a wrong key accepted")
+    check("TAMPER forgery caught (unkeyed rewrite and wrong-key rewrite)")
 
-    # 8. missing log is refused, not a pass
+    # 8. TAMPER C: delete a middle receipt; truncate the tail; delete the file; append a fake. No caller head.
+    for label, mutate in (("middle deleted", lambda l: [l[0], l[2]]),
+                          ("tail truncated", lambda l: l[:2]),
+                          ("duplicate appended", lambda l: l + [l[-1]]),
+                          ("emptied", lambda l: [])):
+        ctx, log = fresh()
+        write(log, mutate(lines_of(log)))
+        if tool(ctx, action="chain")["holds"]:
+            fail(f"{label} NOT caught")
+    ctx, log = fresh()
     os.remove(log)
+    if tool(ctx, action="chain")["holds"]:
+        fail("deleted log file NOT caught")
+    if "expected_head" in json.dumps(baton.SCHEMA):
+        fail("caller-supplied head is still accepted")
+    check("TAMPER delete/truncate/append/empty/file-delete caught by the in-memory anchor")
+
+    # 9. a broken chain is not extended; the break is sticky even if the file is restored
+    ctx, log = fresh()
+    good = lines_of(log)
+    write(log, [good[0], good[2]])
+    ctx.hooks["post_tool_call"](tool_name="terminal", args={"command": "id"}, result="u", task_id="t1")
+    if len(lines_of(log)) != 2:
+        fail("a receipt was appended to a broken chain")
+    write(log, good)
+    if tool(ctx, action="chain")["holds"]:
+        fail("broken chain healed itself")
+    check("broken chain refused, not extended, stays broken")
+
+    # 10. missing log in a fresh run is refused, not a pass
+    receipts.reset(os.path.join(tmp, "never written.jsonl"))
+    ctx = FakeCtx()
+    baton.register(ctx)
     if tool(ctx, action="chain")["code"] != 2 or tool(ctx, action="did_happen", tool="terminal")["happened"]:
         fail("missing log not refused")
-    check("missing log refused")
+    check("no log refused")
 
-    # 9. scrub: no machine paths in the shipped source
+    # 11. scrub: no machine paths in the shipped source
     for name in ("core.py", "receipts.py", "__init__.py", "selftest.py", "plugin.yaml", "README.md"):
         text = open(os.path.join(HERE, name), encoding="utf-8").read()
         if "/home/" + "hermes" in text:

@@ -1,7 +1,7 @@
 """Baton: a Hermes plugin that seals a file, verifies the seal, and keeps a receipt for every tool call.
 
 Registers one tool (`baton`), one slash command (`/baton`) and one post_tool_call hook that
-appends a hashed, chained receipt per tool call (receipts.py). Thin wrappers over core.py.
+appends a keyed, chained, tamper-evident receipt per tool call (receipts.py). Thin wrappers over core.py.
 """
 import json
 import os
@@ -23,7 +23,7 @@ SCHEMA = {
         "action=seal writes <path>.seal.json (sha256, author, UTC time). "
         "action=verify returns holds=true only if the file still matches its seal. "
         "A missing file or missing seal is refused, never treated as a pass. "
-        "action=chain verifies the receipt log (a hash chain, one receipt per tool call). "
+        "action=chain verifies this run's tamper-evident receipt log (keyed hash chain, one receipt per tool call). "
         "action=did_happen answers yes or no: did tool <tool> run, optionally with args or args_sha256."
     ),
     "parameters": {
@@ -36,7 +36,6 @@ SCHEMA = {
             "tool": {"type": "string", "description": "did_happen: tool name the claim is about"},
             "args": {"type": "object", "description": "did_happen: arguments the call is claimed to have used"},
             "args_sha256": {"type": "string", "description": "did_happen: sha256 of the arguments, instead of args"},
-            "expected_head": {"type": "string", "description": "chain/did_happen: head hash saved earlier; detects removed receipts"},
         },
         "required": ["action"],
     },
@@ -52,13 +51,12 @@ def run(action, path="", author="agent", **kw):
         code, msg = core.verify(path)
         return {"success": code != 2, "code": code, "holds": code == 0, "message": msg}
     if action == "chain":
-        code, msg, head = receipts.verify_chain(expected_head=kw.get("expected_head"))
+        code, msg, head = receipts.verify_chain()
         return {"success": code != 2, "code": code, "holds": code == 0, "head": head, "message": msg}
     if action == "did_happen":
         if not kw.get("tool"):
             return {"success": False, "code": 2, "message": "REFUSED: did_happen needs tool"}
-        ok, msg, rec = receipts.did_happen(kw["tool"], kw.get("args"), kw.get("args_sha256"),
-                                           expected_head=kw.get("expected_head"))
+        ok, msg, rec = receipts.did_happen(kw["tool"], kw.get("args"), kw.get("args_sha256"))
         return {"success": True, "code": 0 if ok else 1, "happened": ok, "message": msg, "receipt": rec}
     return {"success": False, "code": 2, "message": f"REFUSED: unknown action {action!r}"}
 
@@ -89,11 +87,11 @@ def _slash(raw_args):
         author = t[1] if head == "seal" and len(t) > 1 else "agent"
         return run(head, t[0], author)["message"]
     if head == "chain":
-        return run("chain", expected_head=rest or None)["message"]
+        return run("chain")["message"]
     if head == "did" and rest:
         t = _tokens(rest)
         return run("did_happen", tool=t[0], args_sha256=t[1] if len(t) > 1 else None)["message"]
-    return ("Usage: /baton seal <file> [author] | verify <file> | chain [head] | did <tool> [args_sha256]"
+    return ("Usage: /baton seal <file> [author] | verify <file> | chain | did <tool> [args_sha256]"
             " (quote paths that contain spaces)")
 
 
