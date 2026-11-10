@@ -34,6 +34,7 @@ import hashlib
 import hmac
 import json
 import os
+import posixpath
 import threading
 from datetime import datetime, timezone
 
@@ -73,24 +74,32 @@ def _norm(p):
 _SHELLISH = ("terminal", "shell", "bash", "exec", "run", "command", "cmd", "process", "script", "code")
 _SHELL_KEYS = ("command", "cmd", "script", "code", "shell")
 _BS = chr(92)
+_MAX_DEPTH, _MAX_STRINGS, _MAX_LEN = 6, 500, 4096
 
 
-def _strings(obj, out, depth=0):
-    if depth > 6 or len(out) > 500:
+def _strings(obj, out, state, depth=0):
+    """Collect strings from tool arguments. Sets state["truncated"] if anything was skipped or cut."""
+    if depth > _MAX_DEPTH:
+        state["truncated"] = True
         return
     if isinstance(obj, str):
-        out.append(obj[:4096])
+        if len(out) >= _MAX_STRINGS:
+            state["truncated"] = True
+            return
+        if len(obj) > _MAX_LEN:
+            state["truncated"] = True
+        out.append(obj[:_MAX_LEN])
     elif isinstance(obj, dict):
         for k, v in obj.items():
-            _strings(k, out, depth + 1)
-            _strings(v, out, depth + 1)
+            _strings(k, out, state, depth + 1)
+            _strings(v, out, state, depth + 1)
     elif isinstance(obj, (list, tuple)):
         for v in obj:
-            _strings(v, out, depth + 1)
+            _strings(v, out, state, depth + 1)
 
 
 def _expand(text, home):
-    """Expand ~, $HOME, ${HOME}, %USERPROFILE%, $HERMES_HOME, $BATON_HOME (best effort)."""
+    """Expand ~, $HOME, ${HOME}, %USERPROFILE%, $HERMES_HOME, $BATON_HOME (lexical, no filesystem)."""
     user = os.path.expanduser("~")
     values = {"HOME": os.environ.get("HOME", user), "USERPROFILE": os.environ.get("USERPROFILE", user),
               "HERMES_HOME": os.environ.get("HERMES_HOME", os.path.dirname(home)), "BATON_HOME": home}
@@ -102,34 +111,50 @@ def _expand(text, home):
     return out.replace(_BS, "/")
 
 
-def touches_home(tool, args, home):
-    """Best effort, never a guarantee. True: the arguments clearly name the Baton folder (after
-    expanding ~, $HOME, $HERMES_HOME, $BATON_HOME, relative segments and symlinks). "unknown": a
-    shell-like tool whose arguments cannot be analysed reliably (indirection, globs, variables,
-    command substitution). False: a non-shell tool and no match."""
-    needles = {_norm(home).lower(), _norm(os.path.realpath(home)).lower()}
-    strs = []
-    _strings(args, strs)
+def _unsafe_token(tok):
+    """UNC, device and drive-relative forms: never run path logic on them (Windows would touch the network)."""
+    t = tok.replace(_BS, "/")
+    if t.startswith("//") or t.startswith("/??/") or "/?/" in t[:6] or "/./" in t[:6]:
+        return True
+    return len(t) >= 2 and t[1] == ":" and t[0].isalpha() and not t[2:3] == "/"
+
+
+def touches_home(tool, args, home, home_real=None):
+    """Best effort, never a guarantee. Purely lexical: nothing in args is ever handed to the filesystem
+    (no realpath, no stat), so a UNC or device path in a tool argument cannot reach the network.
+    True: the arguments clearly name the Baton folder (after expanding ~, $HOME, $HERMES_HOME,
+    $BATON_HOME and normalizing .. segments). "unknown": a shell-like tool whose arguments cannot be
+    analysed reliably, or arguments too large or deep to scan fully. False: nothing found in a
+    non-shell tool that was scanned completely. Symlinks are resolved only for the trusted Baton
+    folder itself (home_real, computed once at startup), never for argument strings."""
+    needles = {_norm(home).lower(), _norm(home_real or home).lower()}
+    strs, state = [], {"truncated": False}
+    _strings(args, strs, state)
     shellish = (any(w in str(tool).lower() for w in _SHELLISH)
                 or (isinstance(args, dict) and any(k in args for k in _SHELL_KEYS)))
-    for text in strs:
+    try:
+        whole = json.dumps(args, default=str, ensure_ascii=False)
+    except (TypeError, ValueError):
+        whole = ""
+        state["truncated"] = True
+    texts = strs + ([whole] if whole else [])
+    for text in texts:
         pieces = [text] + [t.strip("\"'`;|&()<>") for t in text.replace("=", " ").split()]
         for piece in pieces:
             if not piece:
                 continue
             exp = _expand(piece, home)
             for cand in (piece, exp):
-                low = os.path.normcase(cand).replace(_BS, "/").lower()
+                low = cand.replace(_BS, "/").lower()
                 if any(n in low for n in needles):
                     return True
-            try:
-                if "/" in exp or exp.startswith("."):
-                    real = _norm(os.path.realpath(exp)).lower()
-                    if any(real == n or real.startswith(n + "/") for n in needles):
-                        return True
-            except (OSError, ValueError):
-                pass
-    if shellish:
+            if _unsafe_token(piece) or _unsafe_token(exp):
+                continue
+            if "/" in exp or exp.startswith("."):
+                low = posixpath.normpath(exp).lower()
+                if any(low == n or low.startswith(n + "/") for n in needles):
+                    return True
+    if shellish or state["truncated"]:
         return "unknown"
     return False
 
@@ -153,6 +178,7 @@ class Ledger:
         self.key_path = os.path.join(self.home, "receipts.key")
         self.anchor_path = os.path.join(self.home, "receipts.anchor")
         self.lock_path = os.path.join(self.home, "receipts.lock")
+        self.home_real = os.path.realpath(self.home)  # trusted path, resolved once
         self._broken = None
         self._key = None
         self._head, self._count = GENESIS, 0
@@ -319,7 +345,7 @@ class Ledger:
                 "result_sha256": sha(result if result is not None else ""),
                 "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "task_id": str(task_id or ""),
-                "touches_baton_home": touches_home(tool, args, self.home),
+                "touches_baton_home": touches_home(tool, args, self.home, self.home_real),
                 "prev": self._head,
             }
             rec["hash"] = self._mac(rec)

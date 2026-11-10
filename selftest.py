@@ -312,6 +312,33 @@ try:
             fail(f"touches_baton_home missed {cmd!r}")
     if receipts.touches_home("terminal", {"command": "cat $BATON_HOME/receipts.key"}, probe) is not True:
         fail("touches_baton_home missed $BATON_HOME")
+    # untrusted args never reach the filesystem: UNC / device / drive-relative tokens must not call realpath
+    real_realpath, real_exists = os.path.realpath, os.path.exists
+    def boom(*a, **k):
+        raise AssertionError("filesystem touched by an argument string")
+    os.path.realpath = boom
+    os.path.exists = boom
+    try:
+        for tok in ("//evil-host/share/x", chr(92) * 2 + "evil-host" + chr(92) + "share", chr(92) * 2 + "?" + chr(92) + "C:" + chr(92) + "x",
+                    "C:foo", "$HOME/.hermes/baton_selftest_probe/x"):
+            flag = receipts.touches_home("read_file", {"path": tok}, probe, probe)
+            if flag not in (True, False, "unknown"):
+                fail(f"bad flag for {tok!r}: {flag!r}")
+        if receipts.touches_home("read_file", {"path": "$HOME/.hermes/baton_selftest_probe/x"}, probe, probe) is not True:
+            fail("normal $HOME form missed while realpath is disabled")
+    except AssertionError as e:
+        fail(str(e))
+    finally:
+        os.path.realpath, os.path.exists = real_realpath, real_exists
+    # truncation fails to "unknown", never False: deep nesting and a huge list with the path at the end
+    deep = {"a": {"b": {"c": {"d": {"e": {"f": {"g": {"h": probe + "/receipts.key"}}}}}}}}
+    big = [f"item{i}" for i in range(600)] + [probe + "/receipts.key"]
+    for label, a in (("deep", deep), ("big", {"items": big}), ("long", {"x": "a" * 5000 + probe})):
+        if receipts.touches_home("read_file", a, probe, probe) is False:
+            fail(f"{label} arguments read as False; truncation must give true or unknown")
+    clean_big = {"items": [f"item{i}" for i in range(600)]}
+    if receipts.touches_home("read_file", clean_big, probe, probe) != "unknown":
+        fail("a truncated clean scan must be unknown, not false")
     # a shell command that cannot be analysed is "unknown", never false
     for cmd in ("cat $(echo /ho)me/x", "ls /tmp"):
         if receipts.touches_home("terminal", {"command": cmd}, probe) != "unknown":
