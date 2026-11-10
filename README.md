@@ -28,8 +28,10 @@ Local only. No network, no external credentials, no background work. The only se
 
 Where: a terminal, in the folder you cloned (the one that contains `plugin.yaml`).
 
+(On Windows, use `python` instead of `python3`.)
+
 ```bash
-python selftest.py
+python3 selftest.py
 ```
 
 You should see one line starting `SELFTEST PASS`. Any `SELFTEST FAIL` line means stop.

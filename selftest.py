@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Baton selftest. Every check is a refusal: a tamper must be caught or the run fails.
 
-Run: python selftest.py   (exit 0 and a SELFTEST PASS line, or exit 1 with the failing check)
+Run: python3 selftest.py (python on Windows)   (exit 0 and a SELFTEST PASS line, or exit 1 with the failing check)
 Runs on Windows and Linux. Work happens in a temp dir whose name contains a space on purpose.
 """
 import importlib.util
