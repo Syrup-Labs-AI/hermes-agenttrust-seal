@@ -9,7 +9,7 @@ One agent finishes a file and seals it. The next agent verifies the seal before 
 - Slash command: `/baton seal <file> [author]` and `/baton verify <file>`
 - Tool: `baton` (action `seal` or `verify`, plus `path`, optional `author`), so an agent can call it by itself
 
-A seal is a small file next to the original: `<file>.seal.json`. It holds the sha256, size, author, UTC time, git commit if any, and host. The format matches the shell tool `baton-seal`, so either one can verify the other's seals.
+A seal is a small file next to the original: `<file>.seal.json`. It holds the sha256, size, author, UTC time and git commit if any. The host name is not recorded unless you ask for it. The format matches the shell tool `baton-seal`, so either one can verify the other's seals.
 
 Results:
 
@@ -26,7 +26,7 @@ Local only. No network, no keys, no background work.
 Where: a terminal on the machine with this folder.
 
 ```bash
-python3 baton/selftest.py
+python baton/selftest.py
 ```
 
 You should see one line starting `SELFTEST PASS`. Any `SELFTEST FAIL` line means stop.
@@ -36,6 +36,17 @@ hermes plugins validate baton
 ```
 
 You should see `Validation passed.`
+
+## Receipts: a receipt for every tool call
+
+The plugin registers a `post_tool_call` hook. Each tool call appends one line to a local log, `receipts.jsonl` (in the Hermes plugin data directory, or `~/.baton/`, or the path in `BATON_RECEIPT_LOG`). A receipt holds the tool name, sha256 of the arguments, sha256 of the result, UTC time, the previous receipt's hash, and its own hash. Together they form a chain.
+
+- `/baton chain [head]` or tool action `chain`: recompute every hash. `CHAIN HOLDS` or `CHAIN BROKEN`.
+- `/baton did <tool> [args_sha256]` or tool action `did_happen`: did this tool call happen, yes or no. It answers yes only if the chain verifies and a matching receipt exists. A broken or missing log answers no.
+- Honest limits: the log proves what Hermes reported to this plugin, not that the tool did what it claimed. Editing or deleting a middle receipt is caught. Dropping the newest receipts is only caught if you saved the head hash earlier and pass it as `expected_head`. Anyone who can rewrite the whole file and recompute every hash can forge a chain, so keep the head somewhere else.
+- Disclosure: it writes only that local file. No network, no credentials, no background process.
+
+Paths with spaces: quote them in the slash command, for example `/baton verify "C:\My Files\handoff.md"`.
 
 ## Install
 
@@ -70,7 +81,8 @@ rm -r ~/.hermes/plugins/baton
 
 ## Files
 
-- `plugin.yaml` manifest (declares the `baton` tool)
+- `plugin.yaml` manifest (declares the `baton` tool and the `post_tool_call` hook)
 - `__init__.py` registers the tool and the slash command
 - `core.py` seal and verify logic, standard library only
+- `receipts.py` the receipt chain: append, verify, did_happen
 - `selftest.py` proves hold, tamper caught, missing seal refused
