@@ -509,6 +509,29 @@ try:
     led._save_anchor = orig
     if r1 is None or r2 is None or led.verify()[0] != 0:
         fail("a failed promote write made later receipts get refused")
+    # replay after a failed promote: an older anchor whose pending fields match, but the log lacks the pending record
+    ctx, log = fresh()
+    led = receipts.get()
+    home = os.path.dirname(log)
+    ap = os.path.join(home, "receipts.anchor")
+    led.append("t", {"k": 1}, "r")  # receipt 4, promoted
+    led.append("t", {"k": 2}, "r")  # receipt 5, promoted
+    orig = led._save_anchor
+    def failing(count, head, pc=None, ph=None):
+        if pc is None:
+            raise PermissionError("simulated: promote write failed")
+        return orig(count, head, pc, ph)
+    led._save_anchor = failing
+    led.append("t", {"k": 3}, "r")  # receipt 6 lands, promote fails: the anchor on disk is (5, pending 6)
+    led._save_anchor = orig
+    recs_now = [json.loads(x) for x in lines_of(log)]
+    if len(recs_now) != 6:
+        fail("setup: expected 6 receipts")
+    # attacker (no key) truncates the log to 5 receipts and keeps the on-disk anchor (5, pending 6, pending_head matches the
+    # removed receipt); our process knows the pending record should exist
+    write(log, lines_of(log)[:5])
+    if led.verify()[0] != 1 or "pending receipt missing" not in led.verify()[1]:
+        fail(f"replay after a failed promote accepted without the pending record: {led.verify()}")
     check("transient anchor-write failure retried; failed promote is not a rollback")
 
     # 8k. seal limit, shown honestly: the seal is unkeyed, so rewriting file AND seal verifies

@@ -136,15 +136,24 @@ def _strings(obj, state):
 
 
 def _expand(text, home):
+    """Expand ~, $HOME, ${HOME}, %USERPROFILE%, $HERMES_HOME, $BATON_HOME. Returns every plausible reading
+    (the HOME variable and the platform home can differ, e.g. a Windows shell), lexical only."""
     user = os.path.expanduser("~")
-    values = {"HOME": os.environ.get("HOME", user), "USERPROFILE": os.environ.get("USERPROFILE", user),
-              "HERMES_HOME": os.environ.get("HERMES_HOME", os.path.dirname(home)), "BATON_HOME": home}
-    out = text
-    for k, v in values.items():
-        out = out.replace("${" + k + "}", v).replace("$" + k, v).replace("%" + k + "%", v)
-    if out.startswith("~"):
-        out = os.path.expanduser(out)
-    return out.replace(_BS, "/")
+    homes = {os.environ.get("HOME") or user, user}
+    profiles = {os.environ.get("USERPROFILE") or user, user}
+    hermes = os.environ.get("HERMES_HOME")
+    outs = []
+    for h in sorted(homes):
+        for u in sorted(profiles):
+            values = {"HOME": h, "USERPROFILE": u, "HERMES_HOME": hermes or os.path.join(h, ".hermes"),
+                      "BATON_HOME": home}
+            out = text
+            for k, v in values.items():
+                out = out.replace("${" + k + "}", v).replace("$" + k, v).replace("%" + k + "%", v)
+            if out.startswith("~"):
+                out = h + out[1:]
+            outs.append(out.replace(_BS, "/"))
+    return sorted(set(outs))
 
 
 def _unsafe_token(tok):
@@ -194,26 +203,26 @@ def touches_home(tool, args, home, home_real=None):
             for piece in [text] + [t.strip("\"'`;|&()<>") for t in text.replace("=", " ").split()]:
                 if not piece:
                     continue
-                exp = _expand(piece, home)
-                for cand in (piece, exp):
+                exps = _expand(piece, home)
+                for cand in [piece] + exps:
                     if any(n in cand.replace(_BS, "/").lower() for n in needles):
                         return True
                 low = piece.lower()
                 if any(h in low for h in _HINTS):
                     unknown = True
-                if _unsafe_token(piece) or _unsafe_token(exp):
+                if _unsafe_token(piece) or any(_unsafe_token(x) for x in exps):
                     unknown = True
                     continue
-                if _pathlike(piece) or _pathlike(exp):
+                if _pathlike(piece) or any(_pathlike(x) for x in exps):
                     unknown = True  # path-like but not (yet) a match; resolve lexically below
-                    e = exp
-                    if "$" in e or "%" in e or "*" in e or "?" in e or "[" in e:
-                        continue  # cannot resolve lexically
-                    if not (e.startswith("/") or (len(e) >= 3 and e[1] == ":" and e[2] == "/")):
-                        e = cwd + "/" + e
-                    low = posixpath.normpath(e).lower()
-                    if any(low == n or low.startswith(n + "/") for n in needles):
-                        return True
+                    for e in exps:
+                        if "$" in e or "%" in e or "*" in e or "?" in e or "[" in e:
+                            continue  # cannot resolve lexically
+                        if not (e.startswith("/") or (len(e) >= 3 and e[1] == ":" and e[2] == "/")):
+                            e = cwd + "/" + e
+                        low = posixpath.normpath(e).lower()
+                        if any(low == n or low.startswith(n + "/") for n in needles):
+                            return True
         if shellish or state["truncated"] or unknown:
             return "unknown"
         return False
@@ -436,6 +445,10 @@ class Ledger:
                 return 1, f"CHAIN BROKEN: {self._broken}", []
             prev = r["hash"]
         n = len(recs)
+        if replay_ok and not (n == a.get("pending_count") and prev == a.get("pending_head")):
+            # our promote write failed, so the log MUST hold exactly the pending receipt; anything else is a replay
+            self._mark("pending receipt missing after failed promote")
+            return 1, f"CHAIN BROKEN: {self._broken}", []
         if n == a["count"] and prev == a["head"]:
             pass
         elif n == a["count"] + 1 and a.get("pending_count") == n and a.get("pending_head") == prev:
