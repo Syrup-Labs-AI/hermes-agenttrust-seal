@@ -222,15 +222,27 @@ def touches_home(tool, args, home, home_real=None):
 
 
 # ---- ledger ------------------------------------------------------------------------------------------
+WRITE_RETRIES = 6  # another program reading the file on Windows can make one replace fail
+
+
 def _write_private(path, data):
     tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)  # atomic: readers see the old file or the new one, never half
-    _fsync_dir(os.path.dirname(os.path.abspath(path)))
+    delay, last = 0.01, None
+    for _ in range(WRITE_RETRIES):
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)  # atomic: readers see the old file or the new one, never half
+            _fsync_dir(os.path.dirname(os.path.abspath(path)))
+            return
+        except OSError as e:
+            last = e
+            time.sleep(delay)
+            delay *= 2
+    raise last
 
 
 def _fsync_dir(d):
@@ -259,6 +271,7 @@ class Ledger:
         self._broken = None
         self._key = None
         self._head, self._count = GENESIS, 0
+        self._promote_failed = False
         self._max_seen = 0  # highest count this process has seen: a rollback below it is caught
         with self._flock():  # key creation is under the lock, so two first-run processes agree
             state_exists = any(os.path.isfile(p) and os.path.getsize(p) > 0
@@ -389,7 +402,9 @@ class Ledger:
                 self._mark("log exists but its anchor is missing")
                 return 1, f"CHAIN BROKEN: {self._broken}", []
             a = {"count": 0, "head": GENESIS}
-        if a["count"] < self._max_seen:
+        replay_ok = (self._promote_failed and a.get("pending_count") == self._max_seen
+                     and a.get("pending_head") == self._head)  # our own promote write failed: not a rollback
+        if a["count"] < self._max_seen and not replay_ok:
             self._mark(f"anchor count {a['count']} is below {self._max_seen} already seen (rolled back)")
             return 1, f"CHAIN BROKEN: {self._broken}", []
         if not os.path.isfile(self.path):
@@ -425,6 +440,7 @@ class Ledger:
             pass
         elif n == a["count"] + 1 and a.get("pending_count") == n and a.get("pending_head") == prev:
             self._save_anchor(n, prev)  # crash between pending and promote: accept once, promote now
+            self._promote_failed = False
         else:
             self._mark(f"log has {n} receipts, the anchor says {a['count']} (removed, added or rolled back)")
             return 1, f"CHAIN BROKEN: {self._broken}", []
@@ -472,7 +488,11 @@ class Ledger:
                     os.fsync(f.fileno())
                 self._head, self._count = rec["hash"], rec["seq"]
                 self._max_seen = max(self._max_seen, self._count)
-                self._save_anchor(self._count, self._head)  # promote
+                try:
+                    self._save_anchor(self._count, self._head)  # promote
+                    self._promote_failed = False
+                except OSError:
+                    self._promote_failed = True  # the receipt IS written; the next check promotes it
                 return rec
         except Exception:
             DROPPED += 1

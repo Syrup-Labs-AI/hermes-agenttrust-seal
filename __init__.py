@@ -1,4 +1,4 @@
-"""Baton: a Hermes plugin that seals a file, verifies the seal, and keeps a receipt for every tool call.
+"""Baton: a Hermes plugin that seals a file, verifies the seal (change detection, not proof against a deliberate rewrite of both), and keeps a receipt for every tool call.
 
 Registers one tool (`baton`), one slash command (`/baton`) and one post_tool_call hook that
 appends a keyed, chained, tamper-evident receipt per tool call (receipts.py). Thin wrappers over core.py.
@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover
 SCHEMA = {
     "name": "baton",
     "description": (
-        "Seal or verify a file so a handoff can be proven unchanged, and check the receipt log. "
+        "Seal a file and verify the seal later (detects accidental change and edits that do not also rewrite the seal; not proof against a deliberate rewrite of both), and check the receipt log. "
         "action=seal writes <path>.seal.json (sha256, author, UTC time). "
         "action=verify returns holds=true only if the file still matches its seal. "
         "A missing file or missing seal is refused, never treated as a pass. "

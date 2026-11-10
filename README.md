@@ -1,8 +1,10 @@
 # Baton
 
-A Hermes plugin that proves a handoff was not changed.
+A Hermes plugin that detects when a handed-off file has changed, and keeps tamper-evident receipts of tool calls.
 
 One agent finishes a file and seals it. The next agent verifies the seal before trusting the file. If one byte changed, the seal breaks. If there is no seal, verify refuses. It never says "fine" by default.
+
+What a seal is, and is not: it records the file's sha256 in a small portable file next to it. It detects accidental change, and edits by anything that does not also rewrite the seal. It is NOT proof against a deliberate rewrite of both the file and its seal: the seal is unkeyed on purpose, so that it can be verified on another machine, which also means anyone who can write both can forge both. For tamper evidence that needs a secret, see the receipts below.
 
 ## What it adds
 
@@ -10,30 +12,30 @@ One agent finishes a file and seals it. The next agent verifies the seal before 
 - Tool: `baton` (action `seal`, `verify`, `chain` or `did_happen`), so an agent can call it by itself
 - Hook: `post_tool_call`, which writes a tamper-evident receipt for every tool call (see Receipts below)
 
-A seal is a small file next to the original: `<file>.seal.json`. It holds the sha256, size, author, UTC time and git commit if any. The host name is not recorded unless you ask for it. The format matches the shell tool `baton-seal`, so either one can verify the other's seals.
+A seal is a small file next to the original: `<file>.seal.json`. It holds the sha256, size, author, UTC time and git commit if any. The host name is not recorded unless you ask for it. The seal is a plain JSON file, easy to verify with any sha256 tool.
 
 Results:
 
 | Verify says | Meaning | Code |
 |---|---|---|
-| SEAL HOLDS | File is unchanged since sealing | 0 |
-| SEAL BROKEN | File changed after sealing | 1 |
+| SEAL HOLDS | File still matches its seal | 0 |
+| SEAL BROKEN | File no longer matches its seal | 1 |
 | NO SEAL / REFUSED | No seal, no file, or unreadable seal | 2 |
 
 Local only. No network, no external credentials, no background work. The only secret is a random key the plugin generates for itself (see Receipts).
 
 ## Check it first (no install)
 
-Where: a terminal on the machine with this folder.
+Where: a terminal, in the folder you cloned (the one that contains `plugin.yaml`).
 
 ```bash
-python baton/selftest.py
+python selftest.py
 ```
 
 You should see one line starting `SELFTEST PASS`. Any `SELFTEST FAIL` line means stop.
 
 ```bash
-hermes plugins validate baton
+hermes plugins validate .
 ```
 
 You should see `Validation passed.`
@@ -64,9 +66,10 @@ Paths with spaces: quote them in the slash command, for example `/baton verify "
 
 Where: a terminal on the machine that runs Hermes. When: after the check above passes. This changes your live Hermes, so do it on purpose.
 
-1. Copy the folder in:
+1. Copy the plugin files in (run this from the cloned folder):
    ```bash
-   cp -r baton ~/.hermes/plugins/baton
+   mkdir -p ~/.hermes/plugins/baton
+   cp __init__.py core.py receipts.py plugin.yaml ~/.hermes/plugins/baton/
    ```
 2. Turn it on (plugins are off until you opt in):
    ```bash
@@ -78,7 +81,7 @@ Where: a terminal on the machine that runs Hermes. When: after the check above p
 ## Use it
 
 ```
-/baton seal handoff.md alan
+/baton seal handoff.md agent-a
 /baton verify handoff.md
 ```
 
@@ -97,4 +100,5 @@ rm -r ~/.hermes/plugins/baton
 - `__init__.py` registers the tool and the slash command
 - `core.py` seal and verify logic, standard library only
 - `receipts.py` the receipt chain: append, verify, did_happen
-- `selftest.py` proves hold, tamper caught, missing seal refused
+- `selftest.py` 20 checks: seal holds, tamper caught, forgery caught, missing seal refused, races, crash recovery
+- `TESTING.md` what was tested and by whom

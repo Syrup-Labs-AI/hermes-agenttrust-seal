@@ -139,8 +139,8 @@ try:
     for fn in os.listdir(home):
         if fn != "receipts.key" and keyb in open(os.path.join(home, fn), "rb").read():
             fail(f"key material appears in {fn}")
-    if os.name == "posix" and (os.stat(os.path.join(home, "receipts.key")).st_mode & 0o077):
-        fail("key file is readable by group or others")
+    if os.name == "posix" and (os.stat(os.path.join(home, "receipts.key")).st_mode & 0o777) != 0o600:
+        fail(f"key file mode is {oct(os.stat(os.path.join(home, 'receipts.key')).st_mode & 0o777)}, expected 0o600")
     if os.path.commonpath([os.path.abspath(home), HERE]) == HERE:
         fail("state home is inside the plugin folder")
     if keyb.hex() in json.dumps(tool(ctx, action="chain")):
@@ -467,6 +467,67 @@ try:
     if len(lines_of(log)) != 7 or receipts.get().verify()[0] != 0:
         fail(f"odd results/args did not each get a receipt: {len(lines_of(log))}")
     check("extra field rejected; surrogate / object / cyclic args still get a receipt")
+
+    # 8j. a transient failure writing the anchor (another program holding the file on Windows) is NOT a rollback
+    ctx, log = fresh()
+    led = receipts.get()
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if dst.endswith("receipts.anchor") and calls["n"] % 3 != 0:
+            raise PermissionError("simulated: file in use")
+        return real_replace(src, dst)
+
+    receipts.os.replace = flaky
+    try:
+        refused = [i for i in range(20) if ctx.hooks["post_tool_call"](tool_name="t", args={"i": i}, result="r") or False]
+        missing = 0
+        for i in range(20):
+            if led.append("t", {"j": i}, "r") is None:
+                missing += 1
+    finally:
+        receipts.os.replace = real_replace
+    if missing or led.verify()[0] != 0:
+        fail(f"transient anchor-write failure was treated as a rollback ({missing} refused): {led.verify()[1]}")
+    # and a promote that fails for good (write error after the line landed) is picked up by the next check
+    ctx, log = fresh()
+    led = receipts.get()
+    orig = led._save_anchor
+    state = {"fail_next_promote": True}
+
+    def save(count, head, pc=None, ph=None):
+        if pc is None and state["fail_next_promote"] and count > 0:
+            state["fail_next_promote"] = False
+            raise PermissionError("simulated: promote write failed")
+        return orig(count, head, pc, ph)
+
+    led._save_anchor = save
+    r1 = led.append("t", {"k": 1}, "r")
+    r2 = led.append("t", {"k": 2}, "r")
+    led._save_anchor = orig
+    if r1 is None or r2 is None or led.verify()[0] != 0:
+        fail("a failed promote write made later receipts get refused")
+    check("transient anchor-write failure retried; failed promote is not a rollback")
+
+    # 8k. seal limit, shown honestly: the seal is unkeyed, so rewriting file AND seal verifies
+    f2 = os.path.join(tmp, "forge me.md")
+    with open(f2, "w", encoding="utf-8") as fh:
+        fh.write("original\n")
+    baton.core.seal(f2, "selftest")
+    with open(f2, "w", encoding="utf-8") as fh:
+        fh.write("forged\n")
+    if baton.core.verify(f2)[0] != 1:
+        fail("a changed file with the old seal must break")
+    import hashlib as _hl
+    sp = f2 + ".seal.json"
+    rec = json.load(open(sp, encoding="utf-8"))
+    rec["sha256"] = _hl.sha256(open(f2, "rb").read()).hexdigest()
+    json.dump(rec, open(sp, "w", encoding="utf-8"))
+    if baton.core.verify(f2)[0] != 0:
+        fail("limit demo expected the doubly rewritten seal to verify")
+    check("seal limit shown: rewriting file and seal verifies (documented, unkeyed by design)")
 
     # 9. a broken chain is not extended; the break is sticky even if the file is restored
     ctx, log = fresh()

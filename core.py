@@ -1,6 +1,6 @@
 """Baton core: seal a file and verify the seal. Pure stdlib, no Hermes imports.
 
-Seal format is compatible with the shell tool baton-seal (same keys), so either verifies the other's seals.
+The seal is an unkeyed sha256 record: it detects change, it does not authenticate who wrote it.
 Verify codes: 0 SEAL HOLDS, 1 SEAL BROKEN, 2 refused (no file, no seal, or unreadable seal).
 """
 import hashlib
