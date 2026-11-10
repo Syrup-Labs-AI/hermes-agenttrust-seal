@@ -300,7 +300,7 @@ try:
     if a.verify()[0] != 0 or b.verify()[0] != 0:
         fail("shared-folder chain broke")
     r = a.append("read_file", {"path": os.path.join(home, "receipts.key")}, "denied")
-    r2 = a.append("read_file", {"path": "notes/readme.txt"}, "ok")
+    r2 = a.append("search", {"query": "hello"}, "ok")
     if r["touches_baton_home"] is not True or r2["touches_baton_home"] is not False:
         fail(f"touches_baton_home flag wrong: {r['touches_baton_home']!r} {r2['touches_baton_home']!r}")
     # $HOME / ~ forms resolve to the Baton folder when it sits under the user's home
@@ -322,8 +322,8 @@ try:
         for tok in ("//evil-host/share/x", chr(92) * 2 + "evil-host" + chr(92) + "share", chr(92) * 2 + "?" + chr(92) + "C:" + chr(92) + "x",
                     "C:foo", "$HOME/.hermes/baton_selftest_probe/x"):
             flag = receipts.touches_home("read_file", {"path": tok}, probe, probe)
-            if flag not in (True, False, "unknown"):
-                fail(f"bad flag for {tok!r}: {flag!r}")
+            if flag not in (True, "unknown"):
+                fail(f"network-style or odd token {tok!r} must be True or unknown, got {flag!r}")
         if receipts.touches_home("read_file", {"path": "$HOME/.hermes/baton_selftest_probe/x"}, probe, probe) is not True:
             fail("normal $HOME form missed while realpath is disabled")
     except AssertionError as e:
@@ -343,8 +343,32 @@ try:
     for cmd in ("cat $(echo /ho)me/x", "ls /tmp"):
         if receipts.touches_home("terminal", {"command": cmd}, probe) != "unknown":
             fail(f"shell command {cmd!r} should be unknown")
-    if receipts.touches_home("read_file", {"path": "notes/readme.txt"}, probe) is not False:
-        fail("non-shell tool with no match should be False")
+    if receipts.touches_home("search", {"query": "hello"}, probe) is not False:
+        fail("a plain non-path argument should be False")
+    if receipts.touches_home("read_file", {"path": "notes/readme.txt"}, probe) != "unknown":
+        fail("a path-like argument that did not match must be unknown, not False")
+    # relative paths into the home, with ./ and // tricks: True or unknown, never False
+    rhome = os.path.join(tmp, "rel home")
+    here = os.getcwd()
+    os.chdir(tmp)
+    try:
+        for tok in ("rel home/receipts.key", "./rel home/x", ".//rel home//x", "rel home/../rel home/x",
+                    "./rel home/./x"):
+            if receipts.touches_home("read_file", {"path": tok}, rhome, rhome) is False:
+                fail(f"relative path {tok!r} into the home read as False")
+        if receipts.touches_home("read_file", {"path": "rel home/receipts.key"}, rhome, rhome) is not True:
+            fail("simple relative path into the home should be True")
+    finally:
+        os.chdir(here)
+    # a hugely deep structure must not raise and must not be False
+    deep_list = []
+    cur = deep_list
+    for _ in range(5000):
+        nxt = []
+        cur.append(nxt)
+        cur = nxt
+    if receipts.touches_home("search", deep_list, probe) != "unknown":
+        fail("very deep arguments should be unknown")
     check("two ledgers share a folder; calls naming the baton home are flagged")
 
     # 8f. crash recovery: (i) intent written but the log line never landed -> still holds and extends;
@@ -387,6 +411,62 @@ try:
     if receipts.Ledger(home).verify()[0] != 1:
         fail("log line without a matching intent accepted")
     check("crash windows recovered; unmatched extra line is BROKEN")
+
+    # 8g. first run with TWO real processes on an empty folder: one key, one chain, every receipt kept
+    import subprocess
+    home2 = os.path.join(tmp, "empty home race")
+    worker = ("import sys,importlib.util;sp=importlib.util.spec_from_file_location('r',sys.argv[1]);"
+              "m=importlib.util.module_from_spec(sp);sys.modules['r']=m;sp.loader.exec_module(m);"
+              "L=m.Ledger(sys.argv[2]);"
+              "bad=[i for i in range(15) if L.append('t',{'p':sys.argv[3],'i':i},'r') is None];"
+              "sys.exit(1 if bad else 0)")
+    procs = [subprocess.Popen([sys.executable, "-c", worker, os.path.join(HERE, "receipts.py"), home2, str(k)])
+             for k in range(4)]
+    if any(pr.wait(timeout=120) != 0 for pr in procs):
+        fail("a process lost receipts on a first-run race")
+    final = receipts.Ledger(home2)
+    code, msg, _h = final.verify()
+    if code != 0 or "60 receipts" not in msg:
+        fail(f"4 processes x 15 appends on a fresh folder: {msg}")
+    check("first-run race: 4 processes, one key, 60 receipts, chain holds")
+
+    # 8h. torn last line (crash mid-write of the announced receipt) is recovered; a torn line with no announcement is BROKEN
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    led = receipts.get()
+    ap = os.path.join(home, "receipts.anchor")
+    led._save_anchor(led._count, led._head, led._count + 1, "e" * 64)  # announced
+    with open(log, "ab") as fh:
+        fh.write(b'{"seq": 4, "tool": "term')  # torn
+    again = receipts.Ledger(home)
+    if again.verify()[0] != 0 or again.append("terminal", {"command": "id"}, "u") is None:
+        fail("announced torn line not recovered")
+    ctx, log = fresh()
+    home = os.path.dirname(log)
+    with open(log, "ab") as fh:
+        fh.write(b'{"seq": 4, "tool": "term')  # torn, never announced
+    if receipts.Ledger(home).verify()[0] != 1:
+        fail("unannounced torn line accepted")
+    check("torn last line: recovered when announced, BROKEN when not")
+
+    # 8i. an extra unauthenticated field on a receipt is not accepted; odd results still get a receipt
+    ctx, log = fresh()
+    ln = lines_of(log)
+    r0 = json.loads(ln[0])
+    r0["note"] = "added without the key"
+    ln[0] = json.dumps(r0, sort_keys=True)
+    write(log, ln)
+    if receipts.get().verify()[0] != 1:
+        fail("unauthenticated extra field accepted")
+    ctx, log = fresh()
+    cyc = {}
+    cyc["self"] = cyc
+    for res in ("lone \ud800 surrogate", object(), 12345):
+        ctx.hooks["post_tool_call"](tool_name="t", args={"k": 1}, result=res, task_id="x")
+    ctx.hooks["post_tool_call"](tool_name="t", args=cyc, result="ok", task_id="x")
+    if len(lines_of(log)) != 7 or receipts.get().verify()[0] != 0:
+        fail(f"odd results/args did not each get a receipt: {len(lines_of(log))}")
+    check("extra field rejected; surrogate / object / cyclic args still get a receipt")
 
     # 9. a broken chain is not extended; the break is sticky even if the file is restored
     ctx, log = fresh()

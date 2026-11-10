@@ -3,31 +3,35 @@
 Pure stdlib, no Hermes imports, no network, no external credentials.
 
 State lives in one folder, the Baton state home (BATON_HOME if set, else $HERMES_HOME/baton, else
-~/.hermes/baton): receipts.jsonl (the log), receipts.key (32 random bytes, created on first run,
-mode 0600 where the OS enforces it), receipts.anchor (newest hash and count, MAC'd with the key),
-receipts.lock (an OS lock so two Hermes processes can share the folder). Nothing is written into
-the plugin install folder or the repo. The key is never put in a seal, a receipt, a log line or a
-tool result.
+~/.hermes/baton): receipts.jsonl (the log), receipts.key (32 random bytes, created on first run
+under the lock with O_EXCL, mode 0600 where the OS enforces it), receipts.anchor (newest hash and
+count, MAC'd with the key), receipts.lock (an OS lock so two Hermes processes can share the folder).
+Nothing is written into the plugin install folder or the repo. The key is never put in a receipt, a
+log line or a tool result.
 
-Each receipt holds the tool name, sha256 of the arguments, sha256 of the result, UTC time, whether
-a best-effort flag (true, false or "unknown") for whether the call's arguments name the Baton state folder, the previous receipt's hash, and its own hash,
-which is HMAC-SHA256 under the key. The anchor is written before the log line (as "pending") and
-promoted after, so a crash between the two is recoverable and nothing else is. verify never takes
-a head from the caller. A broken chain is never extended. If state exists but the key is missing
-or damaged, the ledger fails closed and stays broken until an operator clears the folder on
-purpose (move or delete the Baton state folder; the old chain can no longer be verified).
+Each receipt holds the tool name, sha256 of the arguments, sha256 of the result, UTC time, a
+best-effort flag (true, false or "unknown") for whether the call's arguments name the Baton state
+folder, the previous receipt's hash, and its own hash, which is HMAC-SHA256 under the key. The
+anchor is written before the log line (as "pending") and promoted after, so a crash between the two
+(including a torn last line) is recoverable and nothing else is. verify never takes a head from the
+caller. A broken chain is never extended. If state exists but the key is missing or damaged at
+startup, the ledger fails closed and stays broken until an operator moves the Baton state folder
+aside on purpose (and the process restarts).
 
 Tamper-evident, not tamper-proof. It stops an edit to the log after the fact by anything that
 cannot read the key file (a rewrite with recomputed plain hashes, deleted, truncated, inserted or
 reordered receipts), and accidental change. It does NOT stop a process running as the same user
 that can read the key file, including an agent with shell access on that account: it can forge a
-valid chain and a valid anchor. Residual risks, stated plainly: (1) key-holder forgery;
-(2) rollback of the log and the anchor together to an older consistent pair is caught only by a
-process that has itself seen a newer count (it keeps the highest count in memory), not by a fresh
-process; (3) touches_baton_home is best effort and bypassable by shell indirection; shell-like tools whose arguments cannot be analysed record "unknown", never false; (4) a replayed pre-promote anchor over the matching log is refused by a process that already saw the newer count, but a fresh process cannot tell it from a real crash; (5) the hashes of arguments and results are unsalted sha256, so low-entropy arguments are
-guessable from the log. Upgrade path (not built): hold the key and a monotonic counter under a
-separate OS user or in a hardware key store. The log proves what Hermes reported to this plugin,
-not that a tool did what it claimed.
+valid chain and a valid anchor. Residual risks, stated plainly: (1) key-holder forgery; (2)
+rollback of the log and the anchor together to an older consistent pair is caught only by a process
+that has itself seen a newer count, not by a fresh process; a replayed pre-promote anchor is the
+same case; (3) deleting the log and the anchor together (key kept) looks like a fresh install;
+(4) touches_baton_home is a conservative classifier: false only when every string is provably
+non-path, so it is mostly "unknown" for file and shell tools; (5) hashes of arguments and results
+are unsalted sha256, so low-entropy arguments are guessable from the log; (6) each tool call
+re-verifies the whole log, so very long logs make every call slower. Upgrade path (not built): hold
+the key and a monotonic counter under a separate OS user or in a hardware key store. The log proves
+what Hermes reported to this plugin, not that a tool did what it claimed.
 """
 import contextlib
 import hashlib
@@ -36,10 +40,14 @@ import json
 import os
 import posixpath
 import threading
+import time
 from datetime import datetime, timezone
 
 GENESIS = "0" * 64
 _FIELDS = ("seq", "tool", "args_sha256", "result_sha256", "ts", "task_id", "touches_baton_home", "prev")
+_ALL = frozenset(_FIELDS) | {"hash"}
+LOCK_TIMEOUT_S = 30.0
+DROPPED = 0  # receipts this process could not write (lock timeout, broken chain, errors)
 
 try:  # OS file lock, so a CLI and a gateway can share the state folder
     import fcntl as _fcntl
@@ -51,12 +59,23 @@ except ImportError:  # Windows
 
 def sha(data):
     if not isinstance(data, (bytes, bytearray)):
-        data = str(data).encode("utf-8")
+        try:
+            data = str(data)
+        except Exception:
+            data = "<unprintable>"
+        data = data.encode("utf-8", "backslashreplace")
     return hashlib.sha256(data).hexdigest()
 
 
 def args_hash(args):
-    return sha(json.dumps(args, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=True))
+    try:
+        text = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=True)
+    except Exception:  # cycles, mixed-type keys, absurd depth
+        try:
+            text = repr(args)
+        except Exception:
+            text = "<unhashable>"
+    return sha(text)
 
 
 def state_home():
@@ -68,38 +87,55 @@ def state_home():
 
 
 def _norm(p):
+    """Trusted paths only (the Baton home, the cwd). Never call this on a tool argument."""
     return os.path.normcase(os.path.abspath(p)).replace("\\", "/")
 
 
+# ---- touches_baton_home: a conservative classifier, purely lexical ---------------------------------
 _SHELLISH = ("terminal", "shell", "bash", "exec", "run", "command", "cmd", "process", "script", "code")
 _SHELL_KEYS = ("command", "cmd", "script", "code", "shell")
 _BS = chr(92)
-_MAX_DEPTH, _MAX_STRINGS, _MAX_LEN = 6, 500, 4096
+_MAX_DEPTH, _MAX_STRINGS, _MAX_LEN, _MAX_WHOLE = 6, 500, 4096, 1000000
+_HINTS = ("baton", "receipts.", ".hermes", "hermes_home")
 
 
-def _strings(obj, out, state, depth=0):
-    """Collect strings from tool arguments. Sets state["truncated"] if anything was skipped or cut."""
-    if depth > _MAX_DEPTH:
-        state["truncated"] = True
-        return
-    if isinstance(obj, str):
-        if len(out) >= _MAX_STRINGS:
-            state["truncated"] = True
-            return
-        if len(obj) > _MAX_LEN:
-            state["truncated"] = True
-        out.append(obj[:_MAX_LEN])
-    elif isinstance(obj, dict):
-        for k, v in obj.items():
-            _strings(k, out, state, depth + 1)
-            _strings(v, out, state, depth + 1)
-    elif isinstance(obj, (list, tuple)):
-        for v in obj:
-            _strings(v, out, state, depth + 1)
+def _strings(obj, state):
+    """Iterative walk (no recursion). Returns strings; sets state["truncated"] if anything was cut."""
+    out, stack = [], [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, str):
+            if len(out) >= _MAX_STRINGS:
+                state["truncated"] = True
+                continue
+            if len(cur) > _MAX_LEN:
+                state["truncated"] = True
+            out.append(cur[:_MAX_LEN])
+        elif isinstance(cur, (dict, list, tuple, set, frozenset)):
+            if depth >= _MAX_DEPTH:
+                state["truncated"] = True
+                continue
+            items = []
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    items.append(k)
+                    items.append(v)
+            else:
+                items.extend(cur)
+            if len(items) > _MAX_STRINGS:
+                state["truncated"] = True
+                items = items[:_MAX_STRINGS]
+            stack.extend((i, depth + 1) for i in items)
+        elif isinstance(cur, (bytes, bytearray)):
+            state["truncated"] = True  # cannot be read as a path reliably
+        elif cur is None or isinstance(cur, (bool, int, float)):
+            pass
+        else:
+            state["truncated"] = True  # an object we do not understand
+    return out
 
 
 def _expand(text, home):
-    """Expand ~, $HOME, ${HOME}, %USERPROFILE%, $HERMES_HOME, $BATON_HOME (lexical, no filesystem)."""
     user = os.path.expanduser("~")
     values = {"HOME": os.environ.get("HOME", user), "USERPROFILE": os.environ.get("USERPROFILE", user),
               "HERMES_HOME": os.environ.get("HERMES_HOME", os.path.dirname(home)), "BATON_HOME": home}
@@ -112,53 +148,80 @@ def _expand(text, home):
 
 
 def _unsafe_token(tok):
-    """UNC, device and drive-relative forms: never run path logic on them (Windows would touch the network)."""
+    """UNC, device and drive-relative forms: never run path logic on them (Windows could touch the network)."""
     t = tok.replace(_BS, "/")
-    if t.startswith("//") or t.startswith("/??/") or "/?/" in t[:6] or "/./" in t[:6]:
+    if t.startswith("//") or t.startswith("/??/") or t[:4] in ("/?/", "/./") or t[:3] in ("/?/", "/./"):
         return True
-    return len(t) >= 2 and t[1] == ":" and t[0].isalpha() and not t[2:3] == "/"
+    return len(t) >= 2 and t[1] == ":" and t[0].isalpha() and t[2:3] != "/"
+
+
+def _pathlike(tok):
+    return any(c in tok for c in ("/", _BS, "~", "$", "%", "*", "?", "[")) or tok.startswith(".") \
+        or (len(tok) >= 2 and tok[1] == ":")
 
 
 def touches_home(tool, args, home, home_real=None):
-    """Best effort, never a guarantee. Purely lexical: nothing in args is ever handed to the filesystem
-    (no realpath, no stat), so a UNC or device path in a tool argument cannot reach the network.
-    True: the arguments clearly name the Baton folder (after expanding ~, $HOME, $HERMES_HOME,
-    $BATON_HOME and normalizing .. segments). "unknown": a shell-like tool whose arguments cannot be
-    analysed reliably, or arguments too large or deep to scan fully. False: nothing found in a
-    non-shell tool that was scanned completely. Symlinks are resolved only for the trusted Baton
-    folder itself (home_real, computed once at startup), never for argument strings."""
+    """Conservative, lexical classifier, never a guarantee. Argument strings are NEVER given to the
+    filesystem (no realpath, exists, isfile, stat). Symlinks are resolved only for the trusted Baton
+    folder (home_real, computed once at startup).
+
+    True      the arguments name the Baton folder (after expanding ~, $HOME, $HERMES_HOME, $BATON_HOME,
+              folding backslashes, joining relative paths with the cwd, and normalizing . and ..).
+    False     only when every string is provably non-path (no slash, backslash, leading dot, tilde,
+              $, % or glob character, no drive prefix, no Baton hint word), nothing was truncated,
+              and the tool is not shell-like.
+    "unknown" everything else: shell-like tools, any path-like string that did not match, UNC or
+              device or drive-relative tokens, hint words, truncated or oversized or exotic arguments."""
     needles = {_norm(home).lower(), _norm(home_real or home).lower()}
-    strs, state = [], {"truncated": False}
-    _strings(args, strs, state)
-    shellish = (any(w in str(tool).lower() for w in _SHELLISH)
-                or (isinstance(args, dict) and any(k in args for k in _SHELL_KEYS)))
+    state = {"truncated": False}
+    unknown = False
     try:
-        whole = json.dumps(args, default=str, ensure_ascii=False)
-    except (TypeError, ValueError):
-        whole = ""
-        state["truncated"] = True
-    texts = strs + ([whole] if whole else [])
-    for text in texts:
-        pieces = [text] + [t.strip("\"'`;|&()<>") for t in text.replace("=", " ").split()]
-        for piece in pieces:
-            if not piece:
-                continue
-            exp = _expand(piece, home)
-            for cand in (piece, exp):
-                low = cand.replace(_BS, "/").lower()
-                if any(n in low for n in needles):
-                    return True
-            if _unsafe_token(piece) or _unsafe_token(exp):
-                continue
-            if "/" in exp or exp.startswith("."):
-                low = posixpath.normpath(exp).lower()
-                if any(low == n or low.startswith(n + "/") for n in needles):
-                    return True
-    if shellish or state["truncated"]:
+        strs = _strings(args, state)
+        try:
+            whole = json.dumps(args, default=str, ensure_ascii=False)
+            if len(whole) > _MAX_WHOLE:
+                state["truncated"] = True
+                whole = whole[:_MAX_WHOLE]
+        except Exception:
+            whole = ""
+            state["truncated"] = True
+        cwd = _norm(os.getcwd())
+        if any(cwd == n or cwd.startswith(n + "/") for n in needles):
+            unknown = True  # a relative name resolves into the Baton folder
+        shellish = (any(w in str(tool).lower() for w in _SHELLISH)
+                    or (isinstance(args, dict) and any(k in args for k in _SHELL_KEYS)))
+        for text in strs + ([whole] if whole else []):
+            for piece in [text] + [t.strip("\"'`;|&()<>") for t in text.replace("=", " ").split()]:
+                if not piece:
+                    continue
+                exp = _expand(piece, home)
+                for cand in (piece, exp):
+                    if any(n in cand.replace(_BS, "/").lower() for n in needles):
+                        return True
+                low = piece.lower()
+                if any(h in low for h in _HINTS):
+                    unknown = True
+                if _unsafe_token(piece) or _unsafe_token(exp):
+                    unknown = True
+                    continue
+                if _pathlike(piece) or _pathlike(exp):
+                    unknown = True  # path-like but not (yet) a match; resolve lexically below
+                    e = exp
+                    if "$" in e or "%" in e or "*" in e or "?" in e or "[" in e:
+                        continue  # cannot resolve lexically
+                    if not (e.startswith("/") or (len(e) >= 3 and e[1] == ":" and e[2] == "/")):
+                        e = cwd + "/" + e
+                    low = posixpath.normpath(e).lower()
+                    if any(low == n or low.startswith(n + "/") for n in needles):
+                        return True
+        if shellish or state["truncated"] or unknown:
+            return "unknown"
+        return False
+    except Exception:  # RecursionError or anything exotic: fail to unknown, never raise, never False
         return "unknown"
-    return False
 
 
+# ---- ledger ------------------------------------------------------------------------------------------
 def _write_private(path, data):
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -167,6 +230,20 @@ def _write_private(path, data):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)  # atomic: readers see the old file or the new one, never half
+    _fsync_dir(os.path.dirname(os.path.abspath(path)))
+
+
+def _fsync_dir(d):
+    try:
+        fd = os.open(d, os.O_RDONLY)
+    except OSError:
+        return  # Windows cannot open a directory this way
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 class Ledger:
@@ -174,48 +251,66 @@ class Ledger:
         self._lock = threading.Lock()
         self.home = home or state_home()
         os.makedirs(self.home, exist_ok=True)
+        self.home_real = os.path.realpath(self.home)  # trusted path, resolved once
         self.path = os.path.join(self.home, "receipts.jsonl")
         self.key_path = os.path.join(self.home, "receipts.key")
         self.anchor_path = os.path.join(self.home, "receipts.anchor")
         self.lock_path = os.path.join(self.home, "receipts.lock")
-        self.home_real = os.path.realpath(self.home)  # trusted path, resolved once
         self._broken = None
         self._key = None
         self._head, self._count = GENESIS, 0
         self._max_seen = 0  # highest count this process has seen: a rollback below it is caught
-        state_exists = any(os.path.isfile(p) and os.path.getsize(p) > 0
-                           for p in (self.path, self.anchor_path))
-        if os.path.isfile(self.key_path) and os.path.getsize(self.key_path) == 32:
-            with open(self.key_path, "rb") as f:
-                self._key = f.read()
-        elif state_exists or os.path.isfile(self.key_path):
-            self._broken = "key missing or damaged while state exists"
-        else:
-            self._key = os.urandom(32)
-            _write_private(self.key_path, self._key)
-        if not self._broken:
-            with self._flock():
+        with self._flock():  # key creation is under the lock, so two first-run processes agree
+            state_exists = any(os.path.isfile(p) and os.path.getsize(p) > 0
+                               for p in (self.path, self.anchor_path))
+            if os.path.isfile(self.key_path) and os.path.getsize(self.key_path) == 32:
+                with open(self.key_path, "rb") as f:
+                    self._key = f.read()
+            elif state_exists or os.path.isfile(self.key_path):
+                self._broken = "key missing or damaged while state exists"
+            else:
+                key = os.urandom(32)
+                fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(key)
+                    f.flush()
+                    os.fsync(f.fileno())
+                _fsync_dir(self.home)
+                self._key = key
+            if not self._broken:
                 self._load_anchor()
 
     @contextlib.contextmanager
     def _flock(self):
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        locked = False
         try:
             if _fcntl:
                 _fcntl.flock(fd, _fcntl.LOCK_EX)
+                locked = True
             else:
                 if os.fstat(fd).st_size == 0:
                     os.write(fd, b"0")
-                os.lseek(fd, 0, 0)
-                _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+                deadline = time.monotonic() + LOCK_TIMEOUT_S
+                while True:
+                    os.lseek(fd, 0, 0)
+                    try:
+                        _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("baton state lock busy")
+                        time.sleep(0.05)
             yield
         finally:
             try:
-                if _fcntl:
-                    _fcntl.flock(fd, _fcntl.LOCK_UN)
-                else:
-                    os.lseek(fd, 0, 0)
-                    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+                if locked:
+                    if _fcntl:
+                        _fcntl.flock(fd, _fcntl.LOCK_UN)
+                    else:
+                        os.lseek(fd, 0, 0)
+                        _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
             finally:
                 os.close(fd)
 
@@ -264,17 +359,22 @@ class Ledger:
             self._broken = msg
 
     def _read(self):
-        recs = []
-        with open(self.path, encoding="utf-8") as f:
-            for n, line in enumerate(f, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    recs.append(json.loads(line))
-                except ValueError:
-                    return recs, f"line {n} is not valid JSON"
-        return recs, None
+        """Returns (records, error, torn_offset). torn_offset is where an invalid FINAL line starts."""
+        recs, offset, torn = [], 0, None
+        with open(self.path, "rb") as f:
+            data = f.read()
+        lines = data.split(b"\n")
+        for n, raw in enumerate(lines, 1):
+            start = offset
+            offset += len(raw) + 1
+            if not raw.strip():
+                continue
+            try:
+                recs.append(json.loads(raw.decode("utf-8")))
+            except ValueError:
+                last = all(not x.strip() for x in lines[n:])
+                return recs, f"line {n} is not valid JSON", (start if last else None)
+        return recs, None, torn
 
     def _check(self):
         """Reads the log ONCE. Returns (code, message, records). 0 holds, 1 broken, 2 no log yet.
@@ -297,14 +397,22 @@ class Ledger:
                 return 2, "NO LOG: no receipts yet", []
             self._mark("log file was deleted")
             return 1, f"CHAIN BROKEN: {self._broken}", []
-        recs, err = self._read()
+        recs, err, torn = self._read()
         if err:
-            self._mark(err)
-            return 1, f"CHAIN BROKEN: {self._broken}", []
-        prev, heads = GENESIS, [GENESIS]
+            if torn is not None and a.get("pending_count") == len(recs) + 1 and a["count"] == len(recs):
+                # crash mid-write of the one line the pending anchor announced: it never landed
+                with open(self.path, "r+b") as f:
+                    f.truncate(torn)
+                    f.flush()
+                    os.fsync(f.fileno())
+                err = None
+            else:
+                self._mark(err)
+                return 1, f"CHAIN BROKEN: {self._broken}", []
+        prev = GENESIS
         for i, r in enumerate(recs, 1):
             try:
-                ok = (r["seq"] == i and r["prev"] == prev
+                ok = (set(r) == _ALL and r["seq"] == i and r["prev"] == prev
                       and hmac.compare_digest(str(r["hash"]), self._mac(r)))
             except (KeyError, TypeError):
                 ok = False
@@ -312,11 +420,10 @@ class Ledger:
                 self._mark(f"receipt {i} was edited, forged or reordered")
                 return 1, f"CHAIN BROKEN: {self._broken}", []
             prev = r["hash"]
-            heads.append(prev)
         n = len(recs)
         if n == a["count"] and prev == a["head"]:
             pass
-        elif (n == a["count"] + 1 and a.get("pending_count") == n and a.get("pending_head") == prev):
+        elif n == a["count"] + 1 and a.get("pending_count") == n and a.get("pending_head") == prev:
             self._save_anchor(n, prev)  # crash between pending and promote: accept once, promote now
         else:
             self._mark(f"log has {n} receipts, the anchor says {a['count']} (removed, added or rolled back)")
@@ -328,37 +435,48 @@ class Ledger:
     def verify(self):
         with self._lock, self._flock():
             code, msg, _recs = self._check()
+            if DROPPED:
+                msg += f" ({DROPPED} receipts could not be written by this process)"
             return code, msg, (self._head if code == 0 else None)
 
     def append(self, tool, args, result, task_id=""):
         """Verify first; refuse to extend a broken chain. Returns the receipt, or None if refused."""
-        with self._lock, self._flock():
-            if self._broken:
-                return None
-            code, _msg, _recs = self._check()
-            if code == 1:
-                return None
-            rec = {
-                "seq": self._count + 1,
-                "tool": str(tool),
-                "args_sha256": args_hash(args),
-                "result_sha256": sha(result if result is not None else ""),
-                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "task_id": str(task_id or ""),
-                "touches_baton_home": touches_home(tool, args, self.home, self.home_real),
-                "prev": self._head,
-            }
-            rec["hash"] = self._mac(rec)
-            self._save_anchor(self._count, self._head, rec["seq"], rec["hash"])  # intent first
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as f:
-                f.write(json.dumps(rec, sort_keys=True) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-            self._head, self._count = rec["hash"], rec["seq"]
-            self._max_seen = max(self._max_seen, self._count)
-            self._save_anchor(self._count, self._head)  # promote
-            return rec
+        global DROPPED
+        touches = touches_home(tool, args, self.home, self.home_real)  # outside the lock: can be slow
+        args_h, result_h = args_hash(args), sha(result if result is not None else "")
+        try:
+            with self._lock, self._flock():
+                if self._broken:
+                    DROPPED += 1
+                    return None
+                code, _msg, _recs = self._check()
+                if code == 1:
+                    DROPPED += 1
+                    return None
+                rec = {
+                    "seq": self._count + 1,
+                    "tool": str(tool),
+                    "args_sha256": args_h,
+                    "result_sha256": result_h,
+                    "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "task_id": str(task_id or ""),
+                    "touches_baton_home": touches,
+                    "prev": self._head,
+                }
+                rec["hash"] = self._mac(rec)
+                self._save_anchor(self._count, self._head, rec["seq"], rec["hash"])  # intent first
+                fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as f:
+                    f.write(json.dumps(rec, sort_keys=True) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                self._head, self._count = rec["hash"], rec["seq"]
+                self._max_seen = max(self._max_seen, self._count)
+                self._save_anchor(self._count, self._head)  # promote
+                return rec
+        except Exception:
+            DROPPED += 1
+            raise
 
     def did_happen(self, tool, args=None, args_sha256=None):
         """Did this tool call happen? (happened, message, receipt). Yes only on a verified chain,
