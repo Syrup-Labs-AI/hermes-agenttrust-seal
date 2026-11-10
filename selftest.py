@@ -615,6 +615,41 @@ try:
         fail(f"swapped key not caught by the pin: {receipts.verify_chain()}")
     check("key pin: swapped key caught")
 
+    # 10d. key file permissions and links: POSIX only (Windows has no owner or mode bits to check)
+    SKIPPED = []
+    if hasattr(os, "getuid"):
+        c8, lp8 = fresh()
+        kp8 = os.path.join(os.path.dirname(lp8), "receipts.key")
+        os.chmod(kp8, 0o644)
+        receipts.reset(os.path.dirname(lp8))
+        v = receipts.verify_chain()
+        if v[0] != 1 or "readable" not in v[1]:
+            fail(f"a group/other-readable key was not refused: {v}")
+        os.chmod(kp8, 0o600)
+        keep = open(kp8, "rb").read()
+        real8 = kp8 + ".real"
+        os.rename(kp8, real8)
+        os.symlink(real8, kp8)
+        receipts.reset(os.path.dirname(lp8))
+        v = receipts.verify_chain()
+        if v[0] != 1 or "link" not in v[1]:
+            fail(f"a symlinked key was not refused: {v}")
+        check("key file: loose permissions and a symlink are REFUSED (POSIX)")
+        # wrong owner needs root to set up (chown to another uid)
+        if os.getuid() == 0:
+            os.remove(kp8)
+            os.rename(real8, kp8)
+            os.chown(kp8, 65534, 65534)
+            receipts.reset(os.path.dirname(lp8))
+            v = receipts.verify_chain()
+            if v[0] != 1:
+                fail(f"a key owned by another account was not refused: {v}")
+            check("key file: wrong owner REFUSED (root only)")
+        else:
+            SKIPPED.append("wrong-owner key (needs root to chown)")
+    else:
+        SKIPPED.append("key permission, symlink and owner checks (POSIX only; run on the VM)")
+
     # 11. scrub: no machine paths in the shipped source
     for name in ("core.py", "receipts.py", "__init__.py", "selftest.py", "plugin.yaml", "README.md"):
         text = open(os.path.join(HERE, name), encoding="utf-8").read()
@@ -626,3 +661,5 @@ finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
 print(f"SELFTEST PASS ({len(CHECKS)}/{len(CHECKS)}): " + "; ".join(CHECKS))
+for _s in SKIPPED:
+    print("SKIPPED: " + _s)

@@ -311,11 +311,20 @@ class Ledger:
         return os.path.join(os.path.dirname(self.home_real), "." + os.path.basename(self.home_real) + ".keypin")
 
     def _write_pin(self):
+        pp = self._pin_path()
+        tmp = f"{pp}.{os.getpid()}.new"
         try:
-            with open(self._pin_path(), "w", encoding="utf-8") as f:
+            if os.path.islink(pp):
+                os.remove(pp)  # replace a planted link instead of writing through it
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(hashlib.sha256(self._key).hexdigest() + chr(10))
+            os.replace(tmp, pp)
         except OSError:
-            pass  # the pin is a second tripwire, never a reason to stop writing receipts
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass  # the pin is a second tripwire, never a reason to stop writing receipts
 
     def _check_pin(self):
         """A swapped key file with the old pin left in place is caught. Same-account code can still rewrite both."""
