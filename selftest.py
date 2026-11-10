@@ -301,8 +301,23 @@ try:
         fail("shared-folder chain broke")
     r = a.append("read_file", {"path": os.path.join(home, "receipts.key")}, "denied")
     r2 = a.append("read_file", {"path": "/etc/hostname"}, "ok")
-    if not r["touches_baton_home"] or r2["touches_baton_home"]:
-        fail("touches_baton_home flag wrong")
+    if r["touches_baton_home"] is not True or r2["touches_baton_home"] is not False:
+        fail(f"touches_baton_home flag wrong: {r['touches_baton_home']!r} {r2['touches_baton_home']!r}")
+    # $HOME / ~ forms resolve to the Baton folder when it sits under the user's home
+    probe = os.path.join(os.path.expanduser("~"), ".hermes", "baton_selftest_probe")
+    for cmd in ("cat $HOME/.hermes/baton_selftest_probe/receipts.key",
+                "cat ~/.hermes/baton_selftest_probe/x",
+                "cat ~/.hermes/baton_selftest_probe/../baton_selftest_probe/x"):
+        if receipts.touches_home("terminal", {"command": cmd}, probe) is not True:
+            fail(f"touches_baton_home missed {cmd!r}")
+    if receipts.touches_home("terminal", {"command": "cat $BATON_HOME/receipts.key"}, probe) is not True:
+        fail("touches_baton_home missed $BATON_HOME")
+    # a shell command that cannot be analysed is "unknown", never false
+    for cmd in ("cat $(echo /ho)me/x", "ls /tmp"):
+        if receipts.touches_home("terminal", {"command": cmd}, probe) != "unknown":
+            fail(f"shell command {cmd!r} should be unknown")
+    if receipts.touches_home("read_file", {"path": "/etc/hostname"}, probe) is not False:
+        fail("non-shell tool with no match should be False")
     check("two ledgers share a folder; calls naming the baton home are flagged")
 
     # 8f. crash recovery: (i) intent written but the log line never landed -> still holds and extends;
@@ -316,17 +331,25 @@ try:
         fail("crash before the log line should hold and extend")
     ctx, log = fresh()
     home = os.path.dirname(log)
-    led = receipts.get()
     ap = os.path.join(home, "receipts.anchor")
+    led = receipts.get()
     led.append("terminal", {"command": "id"}, "u")
-    done = open(ap, "rb").read()
-    # rebuild the pre-promote anchor: committed 3, pending 4
     recs4 = [json.loads(x) for x in lines_of(log)]
-    led._save_anchor(3, recs4[2]["hash"], 4, recs4[3]["hash"])
-    if receipts.Ledger(home).verify()[0] != 0:
+    led._save_anchor(3, recs4[2]["hash"], 4, recs4[3]["hash"])  # crash: line landed, promote never ran
+    crash_anchor = open(ap, "rb").read()
+    survivor = receipts.Ledger(home)
+    if survivor.verify()[0] != 0:
         fail("crash after the log line (before promote) not recovered")
+    promoted = json.loads(open(ap, encoding="utf-8").read())
+    if promoted["count"] != 4 or "pending_count" in promoted:
+        fail(f"pending anchor was not promoted on recovery: {promoted}")
+    if survivor.verify()[0] != 0 or survivor.append("terminal", {"command": "id"}, "u2") is None:
+        fail("recovered chain did not hold or extend")
+    # replay the crash-time anchor over the longer log in the same process: refused
     with open(ap, "wb") as fh:
-        fh.write(done)
+        fh.write(crash_anchor)
+    if survivor.verify()[0] != 1:
+        fail("replayed pre-promote anchor accepted")
     ctx, log = fresh()
     home = os.path.dirname(log)
     ap = os.path.join(home, "receipts.anchor")

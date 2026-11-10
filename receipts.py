@@ -10,7 +10,7 @@ the plugin install folder or the repo. The key is never put in a seal, a receipt
 tool result.
 
 Each receipt holds the tool name, sha256 of the arguments, sha256 of the result, UTC time, whether
-the call's arguments mention the Baton state folder, the previous receipt's hash, and its own hash,
+a best-effort flag (true, false or "unknown") for whether the call's arguments name the Baton state folder, the previous receipt's hash, and its own hash,
 which is HMAC-SHA256 under the key. The anchor is written before the log line (as "pending") and
 promoted after, so a crash between the two is recoverable and nothing else is. verify never takes
 a head from the caller. A broken chain is never extended. If state exists but the key is missing
@@ -24,7 +24,7 @@ that can read the key file, including an agent with shell access on that account
 valid chain and a valid anchor. Residual risks, stated plainly: (1) key-holder forgery;
 (2) rollback of the log and the anchor together to an older consistent pair is caught only by a
 process that has itself seen a newer count (it keeps the highest count in memory), not by a fresh
-process; (3) the hashes of arguments and results are unsalted sha256, so low-entropy arguments are
+process; (3) touches_baton_home is best effort and bypassable by shell indirection; shell-like tools whose arguments cannot be analysed record "unknown", never false; (4) a replayed pre-promote anchor over the matching log is refused by a process that already saw the newer count, but a fresh process cannot tell it from a real crash; (5) the hashes of arguments and results are unsalted sha256, so low-entropy arguments are
 guessable from the log. Upgrade path (not built): hold the key and a monotonic counter under a
 separate OS user or in a hardware key store. The log proves what Hermes reported to this plugin,
 not that a tool did what it claimed.
@@ -70,11 +70,68 @@ def _norm(p):
     return os.path.normcase(os.path.abspath(p)).replace("\\", "/")
 
 
-def mentions_home(args, home):
-    """True if any string in args names the Baton state folder (slash style and case folded)."""
-    needle = _norm(home)
-    hay = json.dumps(args, default=str, ensure_ascii=False).replace("\\\\", "/").replace("\\", "/")
-    return needle in os.path.normcase(hay).replace("\\", "/") or needle in hay
+_SHELLISH = ("terminal", "shell", "bash", "exec", "run", "command", "cmd", "process", "script", "code")
+_SHELL_KEYS = ("command", "cmd", "script", "code", "shell")
+_BS = chr(92)
+
+
+def _strings(obj, out, depth=0):
+    if depth > 6 or len(out) > 500:
+        return
+    if isinstance(obj, str):
+        out.append(obj[:4096])
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _strings(k, out, depth + 1)
+            _strings(v, out, depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _strings(v, out, depth + 1)
+
+
+def _expand(text, home):
+    """Expand ~, $HOME, ${HOME}, %USERPROFILE%, $HERMES_HOME, $BATON_HOME (best effort)."""
+    user = os.path.expanduser("~")
+    values = {"HOME": os.environ.get("HOME", user), "USERPROFILE": os.environ.get("USERPROFILE", user),
+              "HERMES_HOME": os.environ.get("HERMES_HOME", os.path.dirname(home)), "BATON_HOME": home}
+    out = text
+    for k, v in values.items():
+        out = out.replace("${" + k + "}", v).replace("$" + k, v).replace("%" + k + "%", v)
+    if out.startswith("~"):
+        out = os.path.expanduser(out)
+    return out.replace(_BS, "/")
+
+
+def touches_home(tool, args, home):
+    """Best effort, never a guarantee. True: the arguments clearly name the Baton folder (after
+    expanding ~, $HOME, $HERMES_HOME, $BATON_HOME, relative segments and symlinks). "unknown": a
+    shell-like tool whose arguments cannot be analysed reliably (indirection, globs, variables,
+    command substitution). False: a non-shell tool and no match."""
+    needles = {_norm(home).lower(), _norm(os.path.realpath(home)).lower()}
+    strs = []
+    _strings(args, strs)
+    shellish = (any(w in str(tool).lower() for w in _SHELLISH)
+                or (isinstance(args, dict) and any(k in args for k in _SHELL_KEYS)))
+    for text in strs:
+        pieces = [text] + [t.strip("\"'`;|&()<>") for t in text.replace("=", " ").split()]
+        for piece in pieces:
+            if not piece:
+                continue
+            exp = _expand(piece, home)
+            for cand in (piece, exp):
+                low = os.path.normcase(cand).replace(_BS, "/").lower()
+                if any(n in low for n in needles):
+                    return True
+            try:
+                if "/" in exp or exp.startswith("."):
+                    real = _norm(os.path.realpath(exp)).lower()
+                    if any(real == n or real.startswith(n + "/") for n in needles):
+                        return True
+            except (OSError, ValueError):
+                pass
+    if shellish:
+        return "unknown"
+    return False
 
 
 def _write_private(path, data):
@@ -234,7 +291,7 @@ class Ledger:
         if n == a["count"] and prev == a["head"]:
             pass
         elif (n == a["count"] + 1 and a.get("pending_count") == n and a.get("pending_head") == prev):
-            pass  # crash between the pending anchor and the promote: the one extra receipt is ours
+            self._save_anchor(n, prev)  # crash between pending and promote: accept once, promote now
         else:
             self._mark(f"log has {n} receipts, the anchor says {a['count']} (removed, added or rolled back)")
             return 1, f"CHAIN BROKEN: {self._broken}", []
@@ -262,7 +319,7 @@ class Ledger:
                 "result_sha256": sha(result if result is not None else ""),
                 "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "task_id": str(task_id or ""),
-                "touches_baton_home": mentions_home(args, self.home),
+                "touches_baton_home": touches_home(tool, args, self.home),
                 "prev": self._head,
             }
             rec["hash"] = self._mac(rec)
