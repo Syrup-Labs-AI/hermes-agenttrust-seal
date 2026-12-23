@@ -138,6 +138,8 @@ def seal(path, author="agent", include_host=False, sign_key=None):
                 return 2, f"REFUSED: signing failed, nothing was sealed ({err})", None
             rec["signature"] = sig
             signed = "  SIGNED"
+    if os.path.islink(path + SEAL_SUFFIX):
+        return 2, f"REFUSED: {path + SEAL_SUFFIX} is a link, so writing it would overwrite another file", None
     with open(path + SEAL_SUFFIX, "w") as f:
         json.dump(rec, f)
         f.write("\n")

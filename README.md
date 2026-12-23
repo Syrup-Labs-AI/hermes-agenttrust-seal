@@ -65,7 +65,7 @@ export AGENTTRUST_SEAL_GUARD=1
 export AGENTTRUST_SEAL_SIGNERS=~/.ssh/allowed_signers
 ```
 
-With the guard on, the plugin registers a Hermes `pre_tool_call` hook. When an agent calls `read_file` on a file that has a seal, the seal is checked first. BROKEN or FORGED blocks the read and tells the agent why. Everything else is let through: a file with no seal, a seal that holds, a seal that cannot be read, a missing file, any other tool. With signers set, a sealed file whose seal cannot be judged (unreadable seal, missing signers file, empty value, no `ssh-keygen`) is blocked too.
+With the guard on, the plugin registers a Hermes `pre_tool_call` hook. When an agent calls `read_file` on a file that has a seal, the seal is checked first. BROKEN or FORGED blocks the read and tells the agent why. Everything else is let through: a file with no seal, a seal that holds, a seal that cannot be read, a missing file, any other tool. The guard resolves a relative path from the Hermes process folder, which may differ from the agent's. With signers set, a sealed file whose seal cannot be judged (unreadable seal, missing signers file, empty value, no `ssh-keygen`) is blocked too.
 
 ## Check it first (no install)
 

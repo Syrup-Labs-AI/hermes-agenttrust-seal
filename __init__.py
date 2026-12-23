@@ -157,9 +157,15 @@ def _guard(tool_name="", args=None, **_):
         if not isinstance(path, str) or not path:
             return None
         path = os.path.expanduser(path)
-        if not os.path.isfile(path) or not os.path.isfile(path + core.SEAL_SUFFIX):
+        # A link has no seal of its own, so the file it points to is checked too.
+        for candidate in dict.fromkeys((path, os.path.realpath(path))):
+            if not os.path.isfile(candidate) or not os.path.isfile(candidate + core.SEAL_SUFFIX):
+                continue
+            code, msg = core.verify(candidate, signers=signers)
+            if code != 0:
+                break
+        else:
             return None
-        code, msg = core.verify(path, signers=signers)
     except Exception as exc:  # a guard that cannot judge must not wedge an unsigned setup
         if signers is None:
             return None
