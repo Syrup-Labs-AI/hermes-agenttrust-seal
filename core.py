@@ -164,7 +164,9 @@ def verify(path, signers=None):
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return 2, f"NO SEAL: {sp} is unreadable or has no sha256"
     note = ""
-    if signers:
+    if signers is not None:
+        if not signers.strip():
+            return 2, "REFUSED: a signers file was asked for but the value is empty"
         signers = os.path.expanduser(signers)
         if not os.path.isfile(signers):
             return 2, f"REFUSED: no such signers file {signers}"
