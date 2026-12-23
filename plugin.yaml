@@ -1,7 +1,7 @@
 name: agenttrust-seal
 label: AgentTrust Seal
 kind: standalone
-version: 0.3.0
+version: 0.3.1
 manifest_version: 2
 api_version: 1
 license: MIT

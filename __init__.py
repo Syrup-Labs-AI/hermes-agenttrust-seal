@@ -49,7 +49,7 @@ def run(action, path, author="agent", include_host=False, sign_key=None, signers
         return {"success": code == 0, "code": code, "message": msg, "seal": rec,
                 "signed": bool(rec and rec.get("signature"))}
     if action == "verify":
-        code, msg = core.verify(path, signers=signers or None)
+        code, msg = core.verify(path, signers=signers)
         return {"success": code != 2, "code": code, "holds": code == 0, "forged": code == 3, "message": msg}
     return {"success": False, "code": 2, "message": f"REFUSED: unknown action {action!r}"}
 
@@ -79,6 +79,10 @@ _VALUE_FLAG = r"(?:^|\s)--%s\s+(?:\"([^\"]*)\"|'([^']*)'|(.+?))(?=\s+--|\s*$)"
 def _pop_flags(raw):
     """Pull --host, --sign <key> and --signers <file> out of the argument text. Flags go last."""
     flags = {"host": False, "sign": None, "signers": None}
+    # A quoted path comes first and is never searched for flags.
+    quoted = re.match(r"""\s*\S+\s+(?:"[^"]*"|'[^']*')""", raw)
+    head = quoted.group(0) if quoted else ""
+    raw = raw[len(head):]
     for name in ("signers", "sign"):
         m = re.search(_VALUE_FLAG % name, raw)
         if m:
@@ -88,7 +92,7 @@ def _pop_flags(raw):
     if m:
         flags["host"] = True
         raw = raw[:m.start()] + raw[m.end():]
-    return raw.strip(), flags
+    return (head + raw).strip(), flags
 
 
 def _split_args(raw_args):
@@ -103,6 +107,8 @@ def _split_args(raw_args):
         end = rest.find(rest[0], 1)
         if end > 0:
             path, tail = rest[1:end], rest[end + 1:].strip()
+            if tail and action != "seal":
+                return action, "", author  # unknown text after the path: show usage, verify nothing
             return action, path, (tail or author) if action == "seal" else author
     if action != "seal" or os.path.exists(rest):
         return action, rest, author
@@ -139,12 +145,13 @@ def guard_enabled():
 def _guard(tool_name="", args=None, **_):
     """pre_tool_call hook. Blocks a read only when the file has a seal and that seal is BROKEN or FORGED.
 
-    An unsealed file, a missing file, or a seal that cannot be judged is let through: the guard
-    refuses on evidence, never on absence.
+    An unsealed file or a missing file is let through. A seal that cannot be judged is let through
+    too, unless a signers file is configured: then the check was demanded and the read is blocked.
     """
     key = GUARDED_TOOLS.get(tool_name)
     if not key or not isinstance(args, dict):
         return None
+    signers = os.environ.get(GUARD_SIGNERS_ENV)  # set but empty still means a signature is required
     try:
         path = args.get(key)
         if not isinstance(path, str) or not path:
@@ -152,10 +159,12 @@ def _guard(tool_name="", args=None, **_):
         path = os.path.expanduser(path)
         if not os.path.isfile(path) or not os.path.isfile(path + core.SEAL_SUFFIX):
             return None
-        code, msg = core.verify(path, signers=os.environ.get(GUARD_SIGNERS_ENV) or None)
-    except Exception:  # a guard that cannot judge must not wedge the agent
-        return None
-    if code in (1, 3):
+        code, msg = core.verify(path, signers=signers)
+    except Exception as exc:  # a guard that cannot judge must not wedge an unsigned setup
+        if signers is None:
+            return None
+        code, msg = 2, f"REFUSED: the seal could not be checked ({type(exc).__name__})"
+    if code in (1, 3) or (code == 2 and signers is not None):
         return {"action": "block", "message": f"{msg}. AgentTrust Seal guard refused this read."}
     return None
 
