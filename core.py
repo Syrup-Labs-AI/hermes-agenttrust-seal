@@ -138,10 +138,25 @@ def seal(path, author="agent", include_host=False, sign_key=None):
                 return 2, f"REFUSED: signing failed, nothing was sealed ({err})", None
             rec["signature"] = sig
             signed = "  SIGNED"
-    with open(path + SEAL_SUFFIX, "w") as f:
-        json.dump(rec, f)
-        f.write("\n")
+    if os.path.islink(path + SEAL_SUFFIX):
+        return 2, f"REFUSED: {path + SEAL_SUFFIX} is a link, so writing it would overwrite another file", None
+    _replace(path + SEAL_SUFFIX, json.dumps(rec) + "\n")
     return 0, f"SEALED {path}  sha256 {rec['sha256'][:16]}...  by {author}  {rec['sealed_at']}{signed}", rec
+
+
+def _replace(target, text):
+    """Put text at target by replacing the directory entry, never by writing into what is there."""
+    fd, tmp = tempfile.mkstemp(prefix=".seal-", dir=os.path.dirname(os.path.abspath(target)))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        mask = os.umask(0)
+        os.umask(mask)
+        os.chmod(tmp, 0o666 & ~mask)  # mkstemp makes it private; keep the usual file mode
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def verify(path, signers=None):
