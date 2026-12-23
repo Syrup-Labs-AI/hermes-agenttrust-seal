@@ -31,6 +31,19 @@ try:
     os.symlink("f.md", "alias.md")
     got = plugin._guard(tool_name="read_file", args={"path": os.path.join(tmp, "alias.md")})
     assert got and got["action"] == "block", "guard let a linked copy of a tampered file through"
+    # A junk seal beside the link must not stop the target from being judged.
+    pathlib.Path("alias.md.seal.json").write_text("junk")
+    got = plugin._guard(tool_name="read_file", args={"path": os.path.join(tmp, "alias.md")})
+    assert got and got["action"] == "block", "junk seal beside a link let a tampered file through"
+
+    # A hard link at the seal path must not be written into.
+    pathlib.Path("other").write_text("keep\n")
+    pathlib.Path("h.md").write_text("h\n")
+    os.link("other", "h.md.seal.json")
+    assert core.seal("h.md", "test")[0] == 0
+    assert pathlib.Path("other").read_text() == "keep\n", "seal wrote into a hard-linked file"
+    assert core.verify("h.md")[0] == 0
+    assert not [n for n in os.listdir() if n.startswith(".seal-")], "temporary file left behind"
     print("PASS test_link_field")
 finally:
     os.chdir(HERE)
