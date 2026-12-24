@@ -44,6 +44,42 @@ try:
     assert pathlib.Path("other").read_text() == "keep\n", "seal wrote into a hard-linked file"
     assert core.verify("h.md")[0] == 0
     assert not [n for n in os.listdir() if n.startswith(".seal-")], "temporary file left behind"
+
+    # A bad seal on a link in the middle of a chain is not skipped.
+    pathlib.Path("end.md").write_text("end\n")
+    os.symlink("end.md", "mid.md")
+    os.symlink("mid.md", "top.md")
+    assert core.seal("mid.md", "test")[0] == 0
+    pathlib.Path("end.md").write_text("changed\n")
+    got = plugin._guard(tool_name="read_file", args={"path": "top.md"})
+    assert got and got["action"] == "block", "a broken seal in the middle of a chain was skipped"
+
+    # The guard answers, and does not crash, on a path that cannot be resolved.
+    assert plugin._guard(tool_name="read_file", args={"path": "bad\0name"}) is None
+
+    # Sealing again keeps the mode, and a seal path that is a folder is refused.
+    if os.name == "posix":
+        os.chmod("h.md.seal.json", 0o600)
+        assert core.seal("h.md", "test")[0] == 0
+        assert os.stat("h.md.seal.json").st_mode & 0o777 == 0o600, "resealing changed the seal's mode"
+        os.makedirs("far/deep")
+        os.symlink("far/deep", "sub")
+        pathlib.Path("far/n.md").write_text("n\n")
+        assert core.seal("sub/../n.md", "test")[0] == 0 and core.verify("far/n.md")[0] == 0
+    pathlib.Path("d.md").write_text("d\n")
+    os.mkdir("d.md.seal.json")
+    assert core.seal("d.md", "test")[0] == 2
+
+    if sys.platform.startswith("linux"):  # only here can the current folder be removed
+        os.makedirs("gone")
+        pathlib.Path("near.md").write_text("one\n")
+        core.seal("near.md", "test")
+        pathlib.Path("near.md").write_text("two\n")
+        os.chdir("gone")
+        os.rmdir(os.path.join(tmp, "gone"))
+        got = plugin._guard(tool_name="read_file", args={"path": os.path.join(tmp, "near.md")})
+        assert got and got["action"] == "block", "guard failed with the current folder removed"
+        assert plugin._guard(tool_name="read_file", args={"path": "x.md"}) is None
     print("PASS test_link_field")
 finally:
     os.chdir(HERE)

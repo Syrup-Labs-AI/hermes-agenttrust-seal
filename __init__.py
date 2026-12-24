@@ -156,10 +156,13 @@ def _guard(tool_name="", args=None, **_):
     if not isinstance(path, str) or not path:
         return None
     path = os.path.expanduser(path)
-    # A link has no seal of its own, so the file it points to is judged too. Each is judged
-    # alone, and only a blocking answer stops the search.
-    for candidate in dict.fromkeys((path, os.path.realpath(path))):
+    # Every name the read passes through is judged alone; only a blocking answer stops the search.
+    names = _names(path)
+    while True:
         try:
+            candidate = next(names, None)
+            if candidate is None:
+                return None
             if not os.path.isfile(candidate) or not os.path.isfile(candidate + core.SEAL_SUFFIX):
                 continue
             code, msg = core.verify(candidate, signers=signers)
@@ -167,7 +170,18 @@ def _guard(tool_name="", args=None, **_):
             code, msg = 2, f"REFUSED: the seal could not be checked ({type(exc).__name__})"
         if code in (1, 3) or (code == 2 and signers is not None):
             return {"action": "block", "message": f"{msg}. AgentTrust Seal guard refused this read."}
-    return None
+
+
+def _names(path):
+    """The path, each link it goes through, and the real file. If one step fails, the walk ends there."""
+    yield path
+    hop = path
+    for _ in range(40):  # the usual system limit on a chain of links
+        if not os.path.islink(hop):
+            break
+        hop = os.path.join(os.path.dirname(hop), os.readlink(hop))
+        yield hop
+    yield os.path.realpath(path)
 
 
 def register(ctx):
