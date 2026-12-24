@@ -56,6 +56,7 @@ try:
 
     # The guard answers, and does not crash, on a path that cannot be resolved.
     assert plugin._guard(tool_name="read_file", args={"path": "bad\0name"}) is None
+    assert plugin._guard(tool_name="read_file", args={"path": "~a\0b/x"}) is None
 
     # Sealing again keeps the mode, and a seal path that is a folder is refused.
     if os.name == "posix":
@@ -69,6 +70,16 @@ try:
     pathlib.Path("d.md").write_text("d\n")
     os.mkdir("d.md.seal.json")
     assert core.seal("d.md", "test")[0] == 2
+
+    if os.path.isdir("/dev/shm") and os.stat("/dev/shm").st_dev != os.stat(tmp).st_dev:
+        shm = tempfile.mkdtemp(dir="/dev/shm")  # a link to another filesystem, then back out with ..
+        try:
+            os.mkdir(os.path.join(shm, "deep"))
+            pathlib.Path(shm, "x.md").write_text("x\n")
+            os.symlink(os.path.join(shm, "deep"), "other_fs")
+            assert core.seal("other_fs/../x.md", "test")[0] == 0, "sealing across filesystems failed"
+        finally:
+            shutil.rmtree(shm, ignore_errors=True)
 
     if sys.platform.startswith("linux"):  # only here can the current folder be removed
         os.makedirs("gone")

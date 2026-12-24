@@ -164,6 +164,7 @@ def _write_seal(target, text):
     if old and old.st_nlink > 1:
         os.unlink(target)  # drop this name only; the other names keep their content
     flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)  # a pipe swapped in here is refused, not waited on
     with os.fdopen(os.open(target, flags, 0o666), "wb") as f:
         now = os.fstat(f.fileno())
         if not stat.S_ISREG(now.st_mode) or now.st_nlink > 1:

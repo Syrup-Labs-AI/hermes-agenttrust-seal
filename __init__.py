@@ -155,7 +155,6 @@ def _guard(tool_name="", args=None, **_):
     path = args.get(key)
     if not isinstance(path, str) or not path:
         return None
-    path = os.path.expanduser(path)
     # Every name the read passes through is judged alone; only a blocking answer stops the search.
     names = _names(path)
     while True:
@@ -174,8 +173,8 @@ def _guard(tool_name="", args=None, **_):
 
 def _names(path):
     """The path, each link it goes through, and the real file. If one step fails, the walk ends there."""
+    path = hop = os.path.expanduser(path)
     yield path
-    hop = path
     for _ in range(40):  # the usual system limit on a chain of links
         if not os.path.islink(hop):
             break
