@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -138,10 +139,39 @@ def seal(path, author="agent", include_host=False, sign_key=None):
                 return 2, f"REFUSED: signing failed, nothing was sealed ({err})", None
             rec["signature"] = sig
             signed = "  SIGNED"
-    with open(path + SEAL_SUFFIX, "w") as f:
-        json.dump(rec, f)
-        f.write("\n")
+    try:
+        refusal = _write_seal(path + SEAL_SUFFIX, json.dumps(rec) + "\n")
+    except OSError as e:
+        refusal = f"the seal could not be written ({type(e).__name__}: {e.strerror})"
+    if refusal:
+        return 2, f"REFUSED: {refusal}", None
     return 0, f"SEALED {path}  sha256 {rec['sha256'][:16]}...  by {author}  {rec['sealed_at']}{signed}", rec
+
+
+def _write_seal(target, text):
+    """Write the seal without ever writing into another file. Returns a refusal reason, or "".
+
+    An existing seal is rewritten in place, so it keeps its mode and needs no write access to the folder.
+    """
+    try:
+        old = os.lstat(target)
+    except FileNotFoundError:
+        old = None
+    if old and stat.S_ISLNK(old.st_mode):
+        return f"{target} is a link, so writing it would overwrite another file"
+    if old and not stat.S_ISREG(old.st_mode):
+        return f"{target} is not a regular file"
+    if old and old.st_nlink > 1:
+        os.unlink(target)  # drop this name only; the other names keep their content
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)  # a pipe swapped in here is refused, not waited on
+    with os.fdopen(os.open(target, flags, 0o666), "wb") as f:
+        now = os.fstat(f.fileno())
+        if not stat.S_ISREG(now.st_mode) or now.st_nlink > 1:
+            return f"{target} changed while it was being written"
+        f.truncate(0)
+        f.write(text.encode("ascii"))
+    return ""
 
 
 def verify(path, signers=None):
