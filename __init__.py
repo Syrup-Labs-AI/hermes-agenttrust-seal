@@ -155,6 +155,11 @@ def _guard(tool_name="", args=None, **_):
     path = args.get(key)
     if not isinstance(path, str) or not path:
         return None
+    path = os.path.expanduser(path)
+    # A link has no seal of its own, so the file it points to is judged too. Each is judged
+    # alone, and only a blocking answer stops the search.
+    for candidate in dict.fromkeys((path, os.path.realpath(path))):
+        try:
     # Every name the read passes through is judged alone; only a blocking answer stops the search.
     names = _names(path)
     while True:
@@ -169,6 +174,7 @@ def _guard(tool_name="", args=None, **_):
             code, msg = 2, f"REFUSED: the seal could not be checked ({type(exc).__name__})"
         if code in (1, 3) or (code == 2 and signers is not None):
             return {"action": "block", "message": f"{msg}. AgentTrust Seal guard refused this read."}
+    return None
 
 
 def _names(path):
