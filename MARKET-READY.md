@@ -6,7 +6,7 @@ Visibility now: already public. Pushing this branch makes the branch readable. I
 
 ## Proof of the install
 
-Working clone: `/home/hermes/wt-market/hermes-agenttrust-seal`
+Working clone: `the working clone`
 
 | Command | Result |
 | --- | --- |
@@ -28,3 +28,7 @@ Saved output: `docs/demo-terminal.txt`
 ## The one click
 
 Open https://github.com/Syrup-Labs-AI/hermes-agenttrust-seal/tree/market/ready-2027-01-01 and review the branch. The free kit is already public, so this branch is readable. Merging is the owner's click. This branch does not merge and does not change visibility.
+
+## Fresh clone of the pushed branch
+
+A fresh clone of `market/ready-2027-01-01` was made after the first push. `python3 selftest.py` exited 0 and printed `SELFTEST PASS`.
