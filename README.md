@@ -40,7 +40,7 @@ Local only. No network, no background work.
 An unsigned seal proves the file matches the seal. It does not prove who made the seal: anyone who can rewrite both files can make a new seal that holds. A signed seal closes that gap.
 
 ```
-/agenttrust-seal seal handoff.md alan --sign ~/.ssh/id_ed25519
+/agenttrust-seal seal handoff.md demo --sign ~/.ssh/id_ed25519
 /agenttrust-seal verify handoff.md --signers ~/.ssh/allowed_signers
 ```
 
@@ -116,7 +116,7 @@ Then `/agenttrust-seal:agenttrust-seal verify handoff.md` runs the same command 
 ## Use it
 
 ```
-/agenttrust-seal seal handoff.md alan
+/agenttrust-seal seal handoff.md demo
 /agenttrust-seal verify handoff.md
 ```
 
@@ -176,3 +176,30 @@ What the selftest and CI do not prove:
 ## Tested on
 
 Hermes Agent 0.22.2 (Linux) and 0.22.7 (Windows) for the tool and slash command. The selftest runs in CI on Linux, Windows and macOS, Python 3.10 to 3.13. Paths with spaces work, quoted or not.
+
+## 60-second quickstart
+
+You need Python 3.10 or newer. No account and no network.
+
+```bash
+git clone https://github.com/Syrup-Labs-AI/hermes-agenttrust-seal.git
+cd hermes-agenttrust-seal
+git checkout market/ready-2027-01-01
+python3 selftest.py
+printf 'handoff body\n' > /tmp/handoff.md
+python3 core.py seal /tmp/handoff.md --author demo
+python3 core.py verify /tmp/handoff.md
+```
+
+`selftest.py` should print `SELFTEST PASS`. Verify should print `SEAL HOLDS` and exit 0. If the file changes after sealing, verify prints `SEAL BROKEN` and exits 1.
+
+This quickstart was run on the working clone of this branch. The selftest exited 0. Seal exited 0. Verify of the unchanged file exited 0. Verify after an edit exited 1. The saved output is `docs/demo-terminal.txt`.
+
+## Pricing
+
+- Free kit: this plugin, MIT. Seal a file and verify the seal. No account and no network.
+- Paid tier: the AgentTrust health check is the free front door. The paid step behind it is the Attestly pilot, $2,500 once, then $1,500 a month on a three-month minimum. The pilot is refunded if it finds nothing at critical or high severity. Pricing is negotiable.
+
+## Support
+
+Open a GitHub issue on this repository. Include the command you ran and the exit code. Do not paste private keys, tokens, or the contents of a sealed file that is not yours to share.

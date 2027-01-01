@@ -1,0 +1,3 @@
+SEALED /tmp/seal-demo/handoff.md  sha256 a146690f5fda0ae2...  by demo  2027-01-01T07:48:33Z
+SEAL HOLDS: /tmp/seal-demo/handoff.md unchanged since sealing
+SEAL BROKEN: /tmp/seal-demo/handoff.md was changed after sealing
